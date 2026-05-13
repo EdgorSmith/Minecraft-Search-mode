@@ -16,6 +16,7 @@ public class SearchModClient implements ClientModInitializer {
 
 	private static KeyMapping openMenuKey;
 	private static KeyMapping toggleEnabledKey;
+	private static KeyMapping toggleXrayKey;
 
 	@Override
 	public void onInitializeClient() {
@@ -36,6 +37,12 @@ public class SearchModClient implements ClientModInitializer {
 				GLFW.GLFW_KEY_G,
 				category));
 
+		toggleXrayKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.searchmod.toggle_xray",
+				InputConstants.Type.KEYSYM,
+				GLFW.GLFW_KEY_X,
+				category));
+
 		ClientTickEvents.END_CLIENT_TICK.register(mc -> {
 			while (openMenuKey.consumeClick()) {
 				if (mc.screen == null) {
@@ -44,6 +51,10 @@ public class SearchModClient implements ClientModInitializer {
 			}
 			while (toggleEnabledKey.consumeClick()) {
 				ConfigManager.get().enabled = !ConfigManager.get().enabled;
+				ConfigManager.save();
+			}
+			while (toggleXrayKey.consumeClick()) {
+				ConfigManager.get().xray = !ConfigManager.get().xray;
 				ConfigManager.save();
 			}
 			SearchScanner.onClientTick(mc);

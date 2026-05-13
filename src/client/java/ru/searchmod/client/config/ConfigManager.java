@@ -33,6 +33,8 @@ public final class ConfigManager {
 				CONFIG = c != null ? c : SearchConfig.withDefaults();
 				if (CONFIG.selectedBlocks == null) CONFIG.selectedBlocks = new java.util.LinkedHashSet<>();
 				if (CONFIG.selectedEntities == null) CONFIG.selectedEntities = new java.util.LinkedHashSet<>();
+				if (CONFIG.blockColors == null) CONFIG.blockColors = new java.util.HashMap<>();
+				if (CONFIG.entityColors == null) CONFIG.entityColors = new java.util.HashMap<>();
 			} else {
 				CONFIG = SearchConfig.withDefaults();
 				save();

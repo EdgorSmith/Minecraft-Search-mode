@@ -101,13 +101,15 @@ public final class SearchScanner {
 		double eyeY = player.getY();
 		double eyeZ = player.getZ();
 
-		Map<Block, float[]> selectedBlockMap = new HashMap<>();
+		// Map Block -> id string so the scan can store the id with each hit
+		// and the renderer can look up the user-configured color every frame.
+		Map<Block, String> selectedBlockMap = new HashMap<>();
 		for (String id : cfg.selectedBlocks) {
 			ResourceLocation rl = ResourceLocation.tryParse(id);
 			if (rl == null) continue;
 			Block b = BuiltInRegistries.BLOCK.getValue(rl);
 			if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-				selectedBlockMap.put(b, colorForId(id));
+				selectedBlockMap.put(b, id);
 			}
 		}
 		Set<String> selectedEntityIds = new HashSet<>(cfg.selectedEntities);
@@ -144,7 +146,7 @@ public final class SearchScanner {
 	private record ScanJob(
 			List<LevelChunk> chunks,
 			List<Entity> entities,
-			Map<Block, float[]> selectedBlocks,
+			Map<Block, String> selectedBlocks,
 			Set<String> selectedEntities,
 			double eyeX,
 			double eyeY,
@@ -175,8 +177,7 @@ public final class SearchScanner {
 				if (typeId == null) continue;
 				String id = typeId.toString();
 				if (!job.selectedEntities.contains(id)) continue;
-				float[] col = colorForId(id);
-				entityHits.add(new ScanResult.EntityTarget(e, col[0], col[1], col[2]));
+				entityHits.add(new ScanResult.EntityTarget(e, id));
 				if (entityHits.size() >= hardCap) break;
 			}
 		}
@@ -222,7 +223,7 @@ public final class SearchScanner {
 	}
 
 	/** @return true to abort outer iteration when hard cap reached. */
-	private static boolean scanChunk(LevelChunk chunk, Map<Block, float[]> selected,
+	private static boolean scanChunk(LevelChunk chunk, Map<Block, String> selected,
 									  List<ScanResult.BlockTarget> out, int hardCap) {
 		ChunkPos cp = chunk.getPos();
 		int baseX = cp.getMinBlockX();
@@ -240,11 +241,10 @@ public final class SearchScanner {
 					for (int x = 0; x < 16; x++) {
 						BlockState state = section.getBlockState(x, y, z);
 						Block b = state.getBlock();
-						float[] col = selected.get(b);
-						if (col == null) continue;
+						String id = selected.get(b);
+						if (id == null) continue;
 						out.add(new ScanResult.BlockTarget(
-								new BlockPos(baseX + x, baseY + y, baseZ + z),
-								b, col[0], col[1], col[2]));
+								new BlockPos(baseX + x, baseY + y, baseZ + z), b, id));
 						if (out.size() >= hardCap) return true;
 					}
 				}
@@ -253,7 +253,7 @@ public final class SearchScanner {
 		return false;
 	}
 
-	private static boolean sectionMaybeHasAny(LevelChunkSection section, Map<Block, float[]> selected) {
+	private static boolean sectionMaybeHasAny(LevelChunkSection section, Map<Block, String> selected) {
 		try {
 			return section.maybeHas(state -> selected.containsKey(state.getBlock()));
 		} catch (Throwable t) {
@@ -270,26 +270,4 @@ public final class SearchScanner {
 		return dx * dx + dy * dy + dz * dz;
 	}
 
-	/** Deterministic per-id color (HSV from hash). */
-	public static float[] colorForId(String id) {
-		int hash = id.hashCode();
-		float hue = ((hash & 0xFFFF) / (float) 0xFFFF);
-		return hsvToRgb(hue, 0.85f, 1.0f);
-	}
-
-	private static float[] hsvToRgb(float h, float s, float v) {
-		int i = (int) (h * 6f);
-		float f = h * 6f - i;
-		float p = v * (1f - s);
-		float q = v * (1f - f * s);
-		float t = v * (1f - (1f - f) * s);
-		return switch (i % 6) {
-			case 0 -> new float[]{v, t, p};
-			case 1 -> new float[]{q, v, p};
-			case 2 -> new float[]{p, v, t};
-			case 3 -> new float[]{p, q, v};
-			case 4 -> new float[]{t, p, v};
-			default -> new float[]{v, p, q};
-		};
-	}
 }
