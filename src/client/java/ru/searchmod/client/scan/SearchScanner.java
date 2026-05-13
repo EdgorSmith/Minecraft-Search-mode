@@ -22,19 +22,36 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Performs the scan of loaded chunks/entities on the main client thread, but only
- * every {@link #SCAN_INTERVAL_TICKS} ticks to keep frame cost low. Reads selection
- * sets from {@link SearchConfig}, writes results into {@link #latestResult}.
+ * Scans loaded chunks/entities for selected blocks and entity types. Work is dispatched
+ * to a single background thread so the client tick is never blocked, even when the user
+ * selects a very common block. Chunk references are captured on the client thread and
+ * the actual iteration runs off-thread.
+ *
+ * Per-section palette pre-filter (LevelChunkSection.maybeHas) is used to skip sections
+ * that cannot contain any selected block before paying the per-block iteration cost.
  */
 public final class SearchScanner {
-	public static final int SCAN_INTERVAL_TICKS = 10; // ~2 scans per second
+	public static final int SCAN_INTERVAL_TICKS = 20; // ~1 scan per second
 	/** Hard guard against pathological selections (e.g. selecting "minecraft:stone"). */
 	public static final int ABSOLUTE_HARD_CAP = 10_000;
+	/** Upper bound on chunk-radius for blocks regardless of render distance. */
+	public static final int MAX_BLOCK_SCAN_RADIUS = 16;
 
 	private static volatile ScanResult latestResult = ScanResult.empty();
 	private static int tickCounter = 0;
+
+	private static final AtomicBoolean scanInFlight = new AtomicBoolean(false);
+	private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+		Thread t = new Thread(r, "SearchMod-Scanner");
+		t.setDaemon(true);
+		t.setPriority(Thread.NORM_PRIORITY - 1);
+		return t;
+	});
 
 	private SearchScanner() {}
 
@@ -53,24 +70,37 @@ public final class SearchScanner {
 		}
 		if (tickCounter % SCAN_INTERVAL_TICKS != 0) return;
 
-		try {
-			latestResult = runScan(mc, cfg);
-		} catch (Throwable t) {
-			SearchMod.LOGGER.warn("Scan failed", t);
-		}
-	}
-
-	private static ScanResult runScan(Minecraft mc, SearchConfig cfg) {
 		ClientLevel level = mc.level;
 		LocalPlayer player = mc.player;
-		if (level == null || player == null) return ScanResult.empty();
+		if (level == null || player == null) return;
 
+		// Don't enqueue another scan while one is still running.
+		if (!scanInFlight.compareAndSet(false, true)) return;
+
+		// Snapshot everything we need on the main thread.
+		ScanJob job = prepareJob(mc, level, player, cfg);
+		if (job == null) {
+			scanInFlight.set(false);
+			return;
+		}
+
+		EXECUTOR.execute(() -> {
+			try {
+				latestResult = runScan(job);
+			} catch (Throwable t) {
+				SearchMod.LOGGER.warn("Scan failed", t);
+			} finally {
+				scanInFlight.set(false);
+			}
+		});
+	}
+
+	private static ScanJob prepareJob(Minecraft mc, ClientLevel level, LocalPlayer player, SearchConfig cfg) {
 		BlockPos eye = BlockPos.containing(player.getEyePosition());
 		double eyeX = player.getX();
 		double eyeY = player.getY();
 		double eyeZ = player.getZ();
 
-		// Resolve selected blocks to actual Block instances ahead of time.
 		Map<Block, float[]> selectedBlockMap = new HashMap<>();
 		for (String id : cfg.selectedBlocks) {
 			ResourceLocation rl = ResourceLocation.tryParse(id);
@@ -83,43 +113,75 @@ public final class SearchScanner {
 		Set<String> selectedEntityIds = new HashSet<>(cfg.selectedEntities);
 
 		int viewDistance = mc.options.getEffectiveRenderDistance();
-		// Cap chunk scanning radius to render distance for safety.
-		int radius = Math.max(1, Math.min(viewDistance, 16));
+		int configured = cfg.scanRadius > 0 ? cfg.scanRadius : 8;
+		int radius = Math.max(1, Math.min(Math.min(viewDistance, configured), MAX_BLOCK_SCAN_RADIUS));
 		ChunkPos center = new ChunkPos(eye);
 
-		List<ScanResult.BlockTarget> blockHits = new ArrayList<>();
-
-		int hardCap = cfg.limit > 0 ? Math.min(cfg.limit * 4, ABSOLUTE_HARD_CAP) : ABSOLUTE_HARD_CAP;
-
+		// Snapshot chunk references that are loaded right now (main thread).
+		List<LevelChunk> chunks = new ArrayList<>();
 		if (!selectedBlockMap.isEmpty()) {
-			outer:
 			for (int dz = -radius; dz <= radius; dz++) {
 				for (int dx = -radius; dx <= radius; dx++) {
 					LevelChunk chunk = level.getChunkSource().getChunk(center.x + dx, center.z + dz, false);
-					if (chunk == null) continue;
-					if (scanChunk(chunk, selectedBlockMap, blockHits, hardCap)) {
-						break outer;
-					}
+					if (chunk != null) chunks.add(chunk);
 				}
 			}
 		}
 
-		// Entities are cheap — iterate everything currently loaded.
-		List<ScanResult.EntityTarget> entityHits = new ArrayList<>();
+		// Snapshot entities to iterate off-thread. Iterable.iterator() on a Level's entity
+		// view from another thread is unsafe; copy now.
+		List<Entity> entities = new ArrayList<>();
 		if (!selectedEntityIds.isEmpty()) {
 			for (Entity e : level.entitiesForRendering()) {
+				if (e != null) entities.add(e);
+			}
+		}
+
+		int limit = cfg.limit;
+		return new ScanJob(chunks, entities, selectedBlockMap, selectedEntityIds, eyeX, eyeY, eyeZ, limit);
+	}
+
+	private record ScanJob(
+			List<LevelChunk> chunks,
+			List<Entity> entities,
+			Map<Block, float[]> selectedBlocks,
+			Set<String> selectedEntities,
+			double eyeX,
+			double eyeY,
+			double eyeZ,
+			int limit
+	) {}
+
+	private static ScanResult runScan(ScanJob job) {
+		List<ScanResult.BlockTarget> blockHits = new ArrayList<>();
+		int hardCap = job.limit > 0
+				? Math.min(Math.max(64, job.limit * 4), ABSOLUTE_HARD_CAP)
+				: ABSOLUTE_HARD_CAP;
+
+		if (!job.selectedBlocks.isEmpty()) {
+			outer:
+			for (LevelChunk chunk : job.chunks) {
+				if (scanChunk(chunk, job.selectedBlocks, blockHits, hardCap)) {
+					break outer;
+				}
+			}
+		}
+
+		List<ScanResult.EntityTarget> entityHits = new ArrayList<>();
+		if (!job.selectedEntities.isEmpty()) {
+			for (Entity e : job.entities) {
 				if (e == null || !e.isAlive()) continue;
 				ResourceLocation typeId = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
 				if (typeId == null) continue;
 				String id = typeId.toString();
-				if (!selectedEntityIds.contains(id)) continue;
+				if (!job.selectedEntities.contains(id)) continue;
 				float[] col = colorForId(id);
 				entityHits.add(new ScanResult.EntityTarget(e, col[0], col[1], col[2]));
 				if (entityHits.size() >= hardCap) break;
 			}
 		}
 
-		// Sort by distance ascending and apply limit.
+		double eyeX = job.eyeX, eyeY = job.eyeY, eyeZ = job.eyeZ;
 		blockHits.sort((a, b) -> Double.compare(
 				distSq(a.pos(), eyeX, eyeY, eyeZ),
 				distSq(b.pos(), eyeX, eyeY, eyeZ)));
@@ -127,10 +189,8 @@ public final class SearchScanner {
 				a.entity().distanceToSqr(eyeX, eyeY, eyeZ),
 				b.entity().distanceToSqr(eyeX, eyeY, eyeZ)));
 
-		if (cfg.limit > 0) {
-			int totalLimit = cfg.limit;
-			// Distribute limit between blocks and entities proportionally to available,
-			// but always allow at least one of each if both have hits.
+		if (job.limit > 0) {
+			int totalLimit = job.limit;
 			int totalFound = blockHits.size() + entityHits.size();
 			if (totalFound > totalLimit) {
 				int blocksAllowed;
@@ -172,6 +232,8 @@ public final class SearchScanner {
 		for (int sIdx = 0; sIdx < sections.length; sIdx++) {
 			LevelChunkSection section = sections[sIdx];
 			if (section == null || section.hasOnlyAir()) continue;
+			// Fast-path: skip whole section if its palette contains none of our blocks.
+			if (!sectionMaybeHasAny(section, selected)) continue;
 			int baseY = (minSectionY + sIdx) * 16;
 			for (int y = 0; y < 16; y++) {
 				for (int z = 0; z < 16; z++) {
@@ -189,6 +251,16 @@ public final class SearchScanner {
 			}
 		}
 		return false;
+	}
+
+	private static boolean sectionMaybeHasAny(LevelChunkSection section, Map<Block, float[]> selected) {
+		try {
+			return section.maybeHas(state -> selected.containsKey(state.getBlock()));
+		} catch (Throwable t) {
+			// Defensive: if the predicate-based fast path is unavailable for any reason,
+			// fall back to scanning the section.
+			return true;
+		}
 	}
 
 	private static double distSq(BlockPos p, double x, double y, double z) {
