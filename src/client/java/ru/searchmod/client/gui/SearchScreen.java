@@ -37,7 +37,7 @@ import java.util.Set;
  */
 public class SearchScreen extends Screen {
 	private static final int W = 260;
-	private static final int H = 220;
+	private static final int H = 250;
 	private static final int TITLE_H = 16;
 	private static final int TAB_H = 16;
 	private static final int ROW_H = 14;
@@ -109,7 +109,7 @@ public class SearchScreen extends Screen {
 		addRenderableWidget(searchBox);
 
 		limitSlider = new LimitSlider(
-				panelX + 12, panelY + TITLE_H + TAB_H + 60,
+				panelX + 12, panelY + TITLE_H + TAB_H + 78,
 				W - 24, 18, cfg.limit);
 		addRenderableWidget(limitSlider);
 
@@ -163,7 +163,7 @@ public class SearchScreen extends Screen {
 		searchBox.setX(panelX + 6);
 		searchBox.setY(panelY + TITLE_H + TAB_H + 4);
 		limitSlider.setX(panelX + 12);
-		limitSlider.setY(panelY + TITLE_H + TAB_H + 60);
+		limitSlider.setY(panelY + TITLE_H + TAB_H + 78);
 	}
 
 	@Override
@@ -227,15 +227,16 @@ public class SearchScreen extends Screen {
 		drawToggleRow(g, cx, cy + row * 0, mx, my, "Module enabled", cfg.enabled);
 		drawToggleRow(g, cx, cy + row * 1, mx, my, "Tracers (lines)", cfg.tracers);
 		drawToggleRow(g, cx, cy + row * 2, mx, my, "Outline boxes",  cfg.boxes);
+		drawToggleRow(g, cx, cy + row * 3, mx, my, "X-Ray (through walls)", cfg.xray);
 
 		// Limit label
 		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
-		g.drawString(this.font, limitTxt, cx, cy + row * 3 + 4, TEXT_PRIMARY, false);
+		g.drawString(this.font, limitTxt, cx, cy + row * 4 + 4, TEXT_PRIMARY, false);
 
 		// Slider drawn by its widget at panelX+12, panelY+TITLE_H+TAB_H+60
 		// "Unlimited" button
 		int ubx = panelX + 12;
-		int uby = panelY + TITLE_H + TAB_H + 84;
+		int uby = panelY + TITLE_H + TAB_H + 102;
 		int ubw = (W - 24);
 		int ubh = 16;
 		boolean ubHover = inside(mx, my, ubx, uby, ubw, ubh);
@@ -246,11 +247,13 @@ public class SearchScreen extends Screen {
 		g.drawString(this.font, s, ubx + (ubw - sw) / 2, uby + 4, TEXT_PRIMARY, false);
 
 		// Help text
-		int hy = panelY + TITLE_H + TAB_H + 108;
+		int hy = panelY + TITLE_H + TAB_H + 130;
+		g.drawString(this.font, "Scan radius: " + cfg.scanRadius + " chunks",
+				cx, hy, TEXT_PRIMARY, false);
 		g.drawString(this.font, "Tip: drag the title bar to move me.",
-				cx, hy, TEXT_SECONDARY, false);
+				cx, hy + 12, TEXT_SECONDARY, false);
 		g.drawString(this.font, "Press your hotkey to toggle this menu.",
-				cx, hy + 10, TEXT_SECONDARY, false);
+				cx, hy + 22, TEXT_SECONDARY, false);
 	}
 
 	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
@@ -364,14 +367,33 @@ public class SearchScreen extends Screen {
 				ConfigManager.save();
 				return true;
 			}
+			if (inside((int) mx, (int) my, cx, cy + row * 3, W - 24, 14)) {
+				cfg.xray = !cfg.xray;
+				ConfigManager.save();
+				return true;
+			}
 			// Unlimited button
 			int ubx = panelX + 12;
-			int uby = panelY + TITLE_H + TAB_H + 84;
+			int uby = panelY + TITLE_H + TAB_H + 102;
 			int ubw = (W - 24);
 			int ubh = 16;
 			if (inside((int) mx, (int) my, ubx, uby, ubw, ubh)) {
 				cfg.limit = (cfg.limit < 0) ? 64 : -1;
 				if (cfg.limit > 0) limitSlider.setFromValue(cfg.limit);
+				ConfigManager.save();
+				return true;
+			}
+			// Scan radius row at hy line (clickable +/- region)
+			int hy = panelY + TITLE_H + TAB_H + 130;
+			if (inside((int) mx, (int) my, cx, hy, W - 24, 10)) {
+				// Cycle: 4 -> 6 -> 8 -> 10 -> 12 -> 16 -> 4
+				int[] cycle = {4, 6, 8, 10, 12, 16};
+				int cur = cfg.scanRadius;
+				int idx = 0;
+				for (int i = 0; i < cycle.length; i++) {
+					if (cycle[i] == cur) { idx = i; break; }
+				}
+				cfg.scanRadius = cycle[(idx + 1) % cycle.length];
 				ConfigManager.save();
 				return true;
 			}

@@ -23,6 +23,8 @@ public final class SearchRenderer {
 	private SearchRenderer() {}
 
 	public static void register() {
+		// Force-load custom render type class so its pipeline is registered before MC compiles pipelines.
+		SearchRenderTypes.touch();
 		WorldRenderEvents.AFTER_ENTITIES.register(SearchRenderer::render);
 	}
 
@@ -47,7 +49,8 @@ public final class SearchRenderer {
 		ps.pushPose();
 		ps.translate(-camPos.x, -camPos.y, -camPos.z);
 
-		VertexConsumer lineConsumer = consumers.getBuffer(RenderType.LINES);
+		RenderType renderType = SearchRenderTypes.lines(cfg.xray);
+		VertexConsumer lineConsumer = consumers.getBuffer(renderType);
 		Matrix4f mat = ps.last().pose();
 
 		// Camera-space eye position is (0,0,0) after the translate above? No — we translated so world coords become camera-relative.
@@ -94,6 +97,11 @@ public final class SearchRenderer {
 		}
 
 		ps.popPose();
+
+		// Eagerly flush our pass so depth state from later passes can't affect it.
+		if (consumers instanceof MultiBufferSource.BufferSource buffer) {
+			buffer.endBatch(renderType);
+		}
 	}
 
 	private static double lerp(float t, double a, double b) {
