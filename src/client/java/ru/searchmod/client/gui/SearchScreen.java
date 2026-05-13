@@ -1,0 +1,494 @@
+package ru.searchmod.client.gui;
+
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.AbstractSliderButton;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.level.block.Block;
+import ru.searchmod.client.config.ConfigManager;
+import ru.searchmod.client.config.SearchConfig;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * Draggable settings GUI for SearchMod.
+ *
+ * <p>Layout:
+ * <pre>
+ *  +-------------------- title bar (drag) ----------------- X +
+ *  | [BLOCKS] [ENTITIES] [SETTINGS]                           |
+ *  | [search ............................................. ] |
+ *  | [x] minecraft:diamond_ore         #colored               |
+ *  | [ ] minecraft:emerald_ore                                |
+ *  | ...                                                      |
+ *  +----------------------------------------------------------+
+ * </pre>
+ */
+public class SearchScreen extends Screen {
+	private static final int W = 260;
+	private static final int H = 220;
+	private static final int TITLE_H = 16;
+	private static final int TAB_H = 16;
+	private static final int ROW_H = 14;
+	private static final int BG = 0xCC0F0F14;
+	private static final int TITLE_BG = 0xFF1E5BCB;
+	private static final int TITLE_BG_DIS = 0xFF555570;
+	private static final int TAB_BG = 0xFF202028;
+	private static final int TAB_BG_ACTIVE = 0xFF3060A0;
+	private static final int LINE = 0xFF40404A;
+	private static final int TEXT_PRIMARY = 0xFFFFFFFF;
+	private static final int TEXT_SECONDARY = 0xFFBFBFC8;
+	private static final int CHECK_ON = 0xFF44CC44;
+	private static final int CHECK_OFF = 0xFF333340;
+
+	private enum Tab { BLOCKS, ENTITIES, SETTINGS }
+
+	private int panelX;
+	private int panelY;
+	private Tab tab = Tab.BLOCKS;
+
+	private boolean dragging = false;
+	private int dragOffX;
+	private int dragOffY;
+
+	private EditBox searchBox;
+	private LimitSlider limitSlider;
+
+	private final List<Item> allBlocks = new ArrayList<>();
+	private final List<Item> allEntities = new ArrayList<>();
+	private List<Item> filtered = new ArrayList<>();
+	private int listScroll = 0;
+
+	private record Item(String id, String displayName) {}
+
+	public SearchScreen() {
+		super(Component.literal("Search Mod"));
+	}
+
+	@Override
+	protected void init() {
+		SearchConfig cfg = ConfigManager.get();
+		panelX = clampX(cfg.guiX);
+		panelY = clampY(cfg.guiY);
+
+		if (allBlocks.isEmpty()) {
+			for (ResourceLocation rl : BuiltInRegistries.BLOCK.keySet()) {
+				Block b = BuiltInRegistries.BLOCK.getValue(rl);
+				if (b == null || b == net.minecraft.world.level.block.Blocks.AIR) continue;
+				allBlocks.add(new Item(rl.toString(), b.getName().getString()));
+			}
+			allBlocks.sort(Comparator.comparing(Item::id));
+		}
+		if (allEntities.isEmpty()) {
+			for (ResourceLocation rl : BuiltInRegistries.ENTITY_TYPE.keySet()) {
+				EntityType<?> t = BuiltInRegistries.ENTITY_TYPE.getValue(rl);
+				if (t == null) continue;
+				allEntities.add(new Item(rl.toString(), t.getDescription().getString()));
+			}
+			allEntities.sort(Comparator.comparing(Item::id));
+		}
+
+		searchBox = new EditBox(this.font,
+				panelX + 6, panelY + TITLE_H + TAB_H + 4,
+				W - 12, 14,
+				Component.literal("search"));
+		searchBox.setMaxLength(64);
+		searchBox.setHint(Component.literal("type to filter..."));
+		searchBox.setResponder(s -> refreshFilter());
+		addRenderableWidget(searchBox);
+
+		limitSlider = new LimitSlider(
+				panelX + 12, panelY + TITLE_H + TAB_H + 60,
+				W - 24, 18, cfg.limit);
+		addRenderableWidget(limitSlider);
+
+		refreshFilter();
+		updateWidgetVisibility();
+	}
+
+	private int clampX(int x) {
+		return Math.max(0, Math.min(x, this.width - W));
+	}
+
+	private int clampY(int y) {
+		return Math.max(0, Math.min(y, this.height - H));
+	}
+
+	private List<Item> activeSource() {
+		return tab == Tab.BLOCKS ? allBlocks : allEntities;
+	}
+
+	private Set<String> activeSelection() {
+		return tab == Tab.BLOCKS
+				? ConfigManager.get().selectedBlocks
+				: ConfigManager.get().selectedEntities;
+	}
+
+	private void refreshFilter() {
+		String q = searchBox == null ? "" : searchBox.getValue().toLowerCase(Locale.ROOT);
+		filtered.clear();
+		for (Item it : activeSource()) {
+			if (q.isEmpty()
+					|| it.id().toLowerCase(Locale.ROOT).contains(q)
+					|| it.displayName().toLowerCase(Locale.ROOT).contains(q)) {
+				filtered.add(it);
+			}
+		}
+		listScroll = 0;
+	}
+
+	private void updateWidgetVisibility() {
+		boolean listTab = tab != Tab.SETTINGS;
+		searchBox.visible = listTab;
+		searchBox.active = listTab;
+		limitSlider.visible = tab == Tab.SETTINGS;
+		limitSlider.active = tab == Tab.SETTINGS;
+	}
+
+	private void movePanel(int dx, int dy) {
+		panelX = clampX(panelX + dx);
+		panelY = clampY(panelY + dy);
+		// reposition widgets
+		searchBox.setX(panelX + 6);
+		searchBox.setY(panelY + TITLE_H + TAB_H + 4);
+		limitSlider.setX(panelX + 12);
+		limitSlider.setY(panelY + TITLE_H + TAB_H + 60);
+	}
+
+	@Override
+	public boolean isPauseScreen() {
+		return false;
+	}
+
+	@Override
+	public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+		// Render world behind transparent panel
+		super.render(g, mouseX, mouseY, partialTick);
+
+		// Panel background
+		g.fill(panelX, panelY, panelX + W, panelY + H, BG);
+		// Title bar
+		SearchConfig cfg = ConfigManager.get();
+		g.fill(panelX, panelY, panelX + W, panelY + TITLE_H, cfg.enabled ? TITLE_BG : TITLE_BG_DIS);
+		String title = cfg.enabled ? "Search Mod (ON)" : "Search Mod (OFF)";
+		g.drawString(this.font, title, panelX + 6, panelY + 4, TEXT_PRIMARY, false);
+
+		// Close X
+		boolean overClose = inside(mouseX, mouseY, panelX + W - 14, panelY + 2, 12, 12);
+		g.drawString(this.font, "X", panelX + W - 10, panelY + 4,
+				overClose ? 0xFFFF5555 : TEXT_PRIMARY, false);
+
+		// Tabs
+		int tabW = W / 3;
+		for (int i = 0; i < 3; i++) {
+			Tab t = Tab.values()[i];
+			int x0 = panelX + i * tabW;
+			int x1 = (i == 2) ? panelX + W : x0 + tabW;
+			int y0 = panelY + TITLE_H;
+			int y1 = y0 + TAB_H;
+			boolean active = (t == tab);
+			boolean hover = inside(mouseX, mouseY, x0, y0, x1 - x0, TAB_H);
+			int bg = active ? TAB_BG_ACTIVE : (hover ? 0xFF383848 : TAB_BG);
+			g.fill(x0, y0, x1, y1, bg);
+			String name = t.name();
+			int tw = this.font.width(name);
+			g.drawString(this.font, name, x0 + (x1 - x0 - tw) / 2, y0 + 4,
+					TEXT_PRIMARY, false);
+		}
+
+		// Tab separator line
+		g.fill(panelX, panelY + TITLE_H + TAB_H, panelX + W, panelY + TITLE_H + TAB_H + 1, LINE);
+
+		// Content
+		if (tab == Tab.SETTINGS) {
+			renderSettings(g, mouseX, mouseY);
+		} else {
+			renderList(g, mouseX, mouseY);
+		}
+	}
+
+	private void renderSettings(GuiGraphics g, int mx, int my) {
+		SearchConfig cfg = ConfigManager.get();
+		int cx = panelX + 12;
+		int cy = panelY + TITLE_H + TAB_H + 6;
+		int row = 18;
+
+		drawToggleRow(g, cx, cy + row * 0, mx, my, "Module enabled", cfg.enabled);
+		drawToggleRow(g, cx, cy + row * 1, mx, my, "Tracers (lines)", cfg.tracers);
+		drawToggleRow(g, cx, cy + row * 2, mx, my, "Outline boxes",  cfg.boxes);
+
+		// Limit label
+		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
+		g.drawString(this.font, limitTxt, cx, cy + row * 3 + 4, TEXT_PRIMARY, false);
+
+		// Slider drawn by its widget at panelX+12, panelY+TITLE_H+TAB_H+60
+		// "Unlimited" button
+		int ubx = panelX + 12;
+		int uby = panelY + TITLE_H + TAB_H + 84;
+		int ubw = (W - 24);
+		int ubh = 16;
+		boolean ubHover = inside(mx, my, ubx, uby, ubw, ubh);
+		int ubBg = (cfg.limit < 0) ? 0xFF44AA44 : (ubHover ? 0xFF606078 : 0xFF404048);
+		g.fill(ubx, uby, ubx + ubw, uby + ubh, ubBg);
+		String s = cfg.limit < 0 ? "REMOVE LIMIT (active)" : "REMOVE LIMIT";
+		int sw = this.font.width(s);
+		g.drawString(this.font, s, ubx + (ubw - sw) / 2, uby + 4, TEXT_PRIMARY, false);
+
+		// Help text
+		int hy = panelY + TITLE_H + TAB_H + 108;
+		g.drawString(this.font, "Tip: drag the title bar to move me.",
+				cx, hy, TEXT_SECONDARY, false);
+		g.drawString(this.font, "Press your hotkey to toggle this menu.",
+				cx, hy + 10, TEXT_SECONDARY, false);
+	}
+
+	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
+								String label, boolean value) {
+		boolean hover = inside(mx, my, x, y, W - 24, 14);
+		g.fill(x, y + 2, x + 10, y + 12, value ? CHECK_ON : CHECK_OFF);
+		g.fill(x + 1, y + 3, x + 9, y + 11, value ? 0xFF77FF77 : 0xFF1A1A22);
+		g.drawString(this.font, label, x + 14, y + 3,
+				hover ? 0xFFFFFFAA : TEXT_PRIMARY, false);
+	}
+
+	private void renderList(GuiGraphics g, int mx, int my) {
+		int x0 = panelX + 4;
+		int y0 = panelY + TITLE_H + TAB_H + 22;
+		int x1 = panelX + W - 4;
+		int y1 = panelY + H - 4;
+		g.fill(x0, y0, x1, y1, 0xFF14141A);
+		Set<String> sel = activeSelection();
+
+		int rowsVisible = (y1 - y0) / ROW_H;
+		int total = filtered.size();
+		int maxScroll = Math.max(0, total - rowsVisible);
+		if (listScroll > maxScroll) listScroll = maxScroll;
+		if (listScroll < 0) listScroll = 0;
+
+		g.enableScissor(x0, y0, x1, y1);
+		for (int i = 0; i < rowsVisible && (i + listScroll) < total; i++) {
+			Item item = filtered.get(i + listScroll);
+			int ry = y0 + i * ROW_H;
+			boolean hover = inside(mx, my, x0, ry, x1 - x0, ROW_H);
+			if (hover) g.fill(x0, ry, x1, ry + ROW_H, 0xFF242430);
+			boolean on = sel.contains(item.id());
+			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
+			g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
+			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
+			// Truncate to fit
+			int maxW = x1 - (x0 + 18) - 4;
+			while (this.font.width(label) > maxW && label.length() > 4) {
+				label = label.substring(0, label.length() - 2);
+			}
+			g.drawString(this.font, label, x0 + 18, ry + 3, TEXT_PRIMARY, false);
+		}
+		g.disableScissor();
+
+		// Scrollbar
+		if (maxScroll > 0) {
+			int sbX = x1 - 3;
+			int sbH = (y1 - y0);
+			g.fill(sbX, y0, sbX + 3, y1, 0xFF202028);
+			int thumbH = Math.max(10, sbH * rowsVisible / total);
+			int thumbY = y0 + (sbH - thumbH) * listScroll / maxScroll;
+			g.fill(sbX, thumbY, sbX + 3, thumbY + thumbH, 0xFF6080C0);
+		}
+
+		// Footer info
+		int sy = y1 - 10;
+		String info = "selected " + sel.size() + "  |  showing " + total
+				+ (tab == Tab.BLOCKS ? " blocks" : " entities");
+		g.drawString(this.font, info, panelX + 6, sy, TEXT_SECONDARY, false);
+	}
+
+	@Override
+	public boolean mouseClicked(MouseButtonEvent ev, boolean dblClick) {
+		double mx = ev.x();
+		double my = ev.y();
+
+		// Close X
+		if (inside((int) mx, (int) my, panelX + W - 14, panelY + 2, 12, 12)) {
+			this.onClose();
+			return true;
+		}
+
+		// Title bar -> drag
+		if (inside((int) mx, (int) my, panelX, panelY, W - 16, TITLE_H)) {
+			dragging = true;
+			dragOffX = (int) mx - panelX;
+			dragOffY = (int) my - panelY;
+			return true;
+		}
+
+		// Tab strip
+		if (my >= panelY + TITLE_H && my < panelY + TITLE_H + TAB_H
+				&& mx >= panelX && mx < panelX + W) {
+			int tabW = W / 3;
+			int idx = (int) ((mx - panelX) / tabW);
+			if (idx >= 0 && idx < 3) {
+				tab = Tab.values()[idx];
+				refreshFilter();
+				updateWidgetVisibility();
+				return true;
+			}
+		}
+
+		if (tab == Tab.SETTINGS) {
+			SearchConfig cfg = ConfigManager.get();
+			int cx = panelX + 12;
+			int cy = panelY + TITLE_H + TAB_H + 6;
+			int row = 18;
+			if (inside((int) mx, (int) my, cx, cy + row * 0, W - 24, 14)) {
+				cfg.enabled = !cfg.enabled;
+				ConfigManager.save();
+				return true;
+			}
+			if (inside((int) mx, (int) my, cx, cy + row * 1, W - 24, 14)) {
+				cfg.tracers = !cfg.tracers;
+				ConfigManager.save();
+				return true;
+			}
+			if (inside((int) mx, (int) my, cx, cy + row * 2, W - 24, 14)) {
+				cfg.boxes = !cfg.boxes;
+				ConfigManager.save();
+				return true;
+			}
+			// Unlimited button
+			int ubx = panelX + 12;
+			int uby = panelY + TITLE_H + TAB_H + 84;
+			int ubw = (W - 24);
+			int ubh = 16;
+			if (inside((int) mx, (int) my, ubx, uby, ubw, ubh)) {
+				cfg.limit = (cfg.limit < 0) ? 64 : -1;
+				if (cfg.limit > 0) limitSlider.setFromValue(cfg.limit);
+				ConfigManager.save();
+				return true;
+			}
+		} else {
+			// List checkbox click
+			int x0 = panelX + 4;
+			int y0 = panelY + TITLE_H + TAB_H + 22;
+			int x1 = panelX + W - 4;
+			int y1 = panelY + H - 4;
+			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
+				int rowsVisible = (y1 - y0) / ROW_H;
+				int row = (int) ((my - y0) / ROW_H);
+				int idx = row + listScroll;
+				if (row >= 0 && row < rowsVisible && idx >= 0 && idx < filtered.size()) {
+					Item item = filtered.get(idx);
+					Set<String> sel = activeSelection();
+					if (sel.contains(item.id())) sel.remove(item.id());
+					else sel.add(item.id());
+					ConfigManager.save();
+					return true;
+				}
+			}
+		}
+
+		return super.mouseClicked(ev, dblClick);
+	}
+
+	@Override
+	public boolean mouseReleased(MouseButtonEvent ev) {
+		if (dragging) {
+			dragging = false;
+			ConfigManager.get().guiX = panelX;
+			ConfigManager.get().guiY = panelY;
+			ConfigManager.save();
+			return true;
+		}
+		return super.mouseReleased(ev);
+	}
+
+	@Override
+	public boolean mouseDragged(MouseButtonEvent ev, double dx, double dy) {
+		if (dragging) {
+			int newX = clampX((int) ev.x() - dragOffX);
+			int newY = clampY((int) ev.y() - dragOffY);
+			movePanel(newX - panelX, newY - panelY);
+			return true;
+		}
+		return super.mouseDragged(ev, dx, dy);
+	}
+
+	@Override
+	public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+		if (tab != Tab.SETTINGS) {
+			int x0 = panelX + 4;
+			int y0 = panelY + TITLE_H + TAB_H + 22;
+			int x1 = panelX + W - 4;
+			int y1 = panelY + H - 4;
+			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
+				listScroll -= (int) Math.signum(sy) * 3;
+				return true;
+			}
+		}
+		return super.mouseScrolled(mx, my, sx, sy);
+	}
+
+	@Override
+	public boolean keyPressed(KeyEvent ev) {
+		// Close on Escape handled by super
+		return super.keyPressed(ev);
+	}
+
+	@Override
+	public void onClose() {
+		ConfigManager.get().guiX = panelX;
+		ConfigManager.get().guiY = panelY;
+		ConfigManager.save();
+		super.onClose();
+	}
+
+	private static boolean inside(int mx, int my, int x, int y, int w, int h) {
+		return mx >= x && mx < x + w && my >= y && my < y + h;
+	}
+
+	/** Slider 1..1000 controlling SearchConfig.limit. Disabled while limit==-1. */
+	private static class LimitSlider extends AbstractSliderButton {
+		LimitSlider(int x, int y, int width, int height, int currentLimit) {
+			super(x, y, width, height, Component.literal("Limit"),
+					currentLimit > 0 ? toSlider(currentLimit) : toSlider(64));
+			updateMessage();
+		}
+
+		void setFromValue(int v) {
+			this.value = toSlider(Math.max(1, Math.min(1000, v)));
+			updateMessage();
+		}
+
+		private static double toSlider(int v) {
+			return (Math.max(1, Math.min(1000, v)) - 1) / 999.0;
+		}
+
+		private static int fromSlider(double s) {
+			return Math.max(1, Math.min(1000, (int) Math.round(1 + s * 999.0)));
+		}
+
+		@Override
+		protected void updateMessage() {
+			SearchConfig cfg = ConfigManager.get();
+			String txt = (cfg.limit < 0) ? "Unlimited" : ("Limit: " + fromSlider(this.value));
+			this.setMessage(Component.literal(txt));
+		}
+
+		@Override
+		protected void applyValue() {
+			SearchConfig cfg = ConfigManager.get();
+			if (cfg.limit < 0) return; // Don't override unlimited via slider drag
+			cfg.limit = fromSlider(this.value);
+			ConfigManager.save();
+		}
+	}
+}
