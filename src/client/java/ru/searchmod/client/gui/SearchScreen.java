@@ -27,13 +27,17 @@ import java.util.Set;
  * <p>Layout:
  * <pre>
  *  +-------------------- title bar (drag) ----------------- X +
- *  | [BLOCKS] [ENTITIES] [SETTINGS]                           |
+ *  | [BLOCKS] [ENTITIES] [1 BLOCK] [SETTINGS]                 |
  *  | [search ............................................. ] |
  *  | [x] minecraft:diamond_ore         #colored               |
  *  | [ ] minecraft:emerald_ore                                |
  *  | ...                                                      |
  *  +----------------------------------------------------------+
  * </pre>
+ *
+ * <p>The {@code 1 BLOCK} tab uses single-select semantics (radio): clicking a row sets
+ * {@link SearchConfig#singleBlock}. The actual highlighting is gated by
+ * {@link SearchConfig#singleMode}, which is toggled from the SETTINGS tab.
  */
 public class SearchScreen extends Screen {
 	private static final int W = 260;
@@ -52,7 +56,30 @@ public class SearchScreen extends Screen {
 	private static final int CHECK_ON = 0xFF44CC44;
 	private static final int CHECK_OFF = 0xFF333340;
 
-	private enum Tab { BLOCKS, ENTITIES, SETTINGS }
+	private enum Tab {
+		BLOCKS("BLOCKS"),
+		ENTITIES("ENTITIES"),
+		SINGLE("1 BLOCK"),
+		SETTINGS("SETTINGS");
+
+		final String label;
+		Tab(String label) { this.label = label; }
+	}
+
+	/** Vertical spacing for a settings row. */
+	private static final int SETTINGS_ROW_H = 18;
+	/** Number of toggle rows in the SETTINGS tab (Module/Tracers/Boxes/X-Ray/SingleMode). */
+	private static final int SETTINGS_TOGGLE_COUNT = 5;
+	/**
+	 * Offset (from top of content area = panelY + TITLE_H + TAB_H) of the limit slider.
+	 * Leaves enough room for the toggle rows and a small gap for the "Limit:" label.
+	 * Toggle block bottom = 6 + 18*N + 14; +12 gap before slider.
+	 */
+	private static final int SLIDER_DY = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT + 14;
+	/** Offset of the "REMOVE LIMIT" button (below the slider). */
+	private static final int UNLIMITED_DY = SLIDER_DY + 24;
+	/** Offset of the scan-radius row. */
+	private static final int SCAN_RADIUS_DY = UNLIMITED_DY + 28;
 
 	private int panelX;
 	private int panelY;
@@ -109,7 +136,7 @@ public class SearchScreen extends Screen {
 		addRenderableWidget(searchBox);
 
 		limitSlider = new LimitSlider(
-				panelX + 12, panelY + TITLE_H + TAB_H + 78,
+				panelX + 12, panelY + TITLE_H + TAB_H + SLIDER_DY,
 				W - 24, 18, cfg.limit);
 		addRenderableWidget(limitSlider);
 
@@ -126,13 +153,20 @@ public class SearchScreen extends Screen {
 	}
 
 	private List<Item> activeSource() {
-		return tab == Tab.BLOCKS ? allBlocks : allEntities;
+		return switch (tab) {
+			case BLOCKS, SINGLE -> allBlocks;
+			case ENTITIES -> allEntities;
+			case SETTINGS -> allBlocks; // unused; SETTINGS doesn't render the list
+		};
 	}
 
+	/** Returns the multi-select set for the current list tab, or {@code null} for SINGLE/SETTINGS. */
 	private Set<String> activeSelection() {
-		return tab == Tab.BLOCKS
-				? ConfigManager.get().selectedBlocks
-				: ConfigManager.get().selectedEntities;
+		return switch (tab) {
+			case BLOCKS -> ConfigManager.get().selectedBlocks;
+			case ENTITIES -> ConfigManager.get().selectedEntities;
+			case SINGLE, SETTINGS -> null;
+		};
 	}
 
 	private void refreshFilter() {
@@ -163,7 +197,7 @@ public class SearchScreen extends Screen {
 		searchBox.setX(panelX + 6);
 		searchBox.setY(panelY + TITLE_H + TAB_H + 4);
 		limitSlider.setX(panelX + 12);
-		limitSlider.setY(panelY + TITLE_H + TAB_H + 78);
+		limitSlider.setY(panelY + TITLE_H + TAB_H + SLIDER_DY);
 	}
 
 	@Override
@@ -190,18 +224,20 @@ public class SearchScreen extends Screen {
 				overClose ? 0xFFFF5555 : TEXT_PRIMARY, false);
 
 		// Tabs
-		int tabW = W / 3;
-		for (int i = 0; i < 3; i++) {
-			Tab t = Tab.values()[i];
+		Tab[] tabs = Tab.values();
+		int tabCount = tabs.length;
+		int tabW = W / tabCount;
+		for (int i = 0; i < tabCount; i++) {
+			Tab t = tabs[i];
 			int x0 = panelX + i * tabW;
-			int x1 = (i == 2) ? panelX + W : x0 + tabW;
+			int x1 = (i == tabCount - 1) ? panelX + W : x0 + tabW;
 			int y0 = panelY + TITLE_H;
 			int y1 = y0 + TAB_H;
 			boolean active = (t == tab);
 			boolean hover = inside(mouseX, mouseY, x0, y0, x1 - x0, TAB_H);
 			int bg = active ? TAB_BG_ACTIVE : (hover ? 0xFF383848 : TAB_BG);
 			g.fill(x0, y0, x1, y1, bg);
-			String name = t.name();
+			String name = t.label;
 			int tw = this.font.width(name);
 			g.drawString(this.font, name, x0 + (x1 - x0 - tw) / 2, y0 + 4,
 					TEXT_PRIMARY, false);
@@ -222,21 +258,21 @@ public class SearchScreen extends Screen {
 		SearchConfig cfg = ConfigManager.get();
 		int cx = panelX + 12;
 		int cy = panelY + TITLE_H + TAB_H + 6;
-		int row = 18;
+		int row = SETTINGS_ROW_H;
 
 		drawToggleRow(g, cx, cy + row * 0, mx, my, "Module enabled", cfg.enabled);
 		drawToggleRow(g, cx, cy + row * 1, mx, my, "Tracers (lines)", cfg.tracers);
 		drawToggleRow(g, cx, cy + row * 2, mx, my, "Outline boxes",  cfg.boxes);
 		drawToggleRow(g, cx, cy + row * 3, mx, my, "X-Ray (through walls)", cfg.xray);
+		drawToggleRow(g, cx, cy + row * 4, mx, my, "Single block (1) mode", cfg.singleMode);
 
-		// Limit label
+		// Limit label (above slider)
 		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
-		g.drawString(this.font, limitTxt, cx, cy + row * 4 + 4, TEXT_PRIMARY, false);
+		g.drawString(this.font, limitTxt, cx, panelY + TITLE_H + TAB_H + SLIDER_DY - 12, TEXT_PRIMARY, false);
 
-		// Slider drawn by its widget at panelX+12, panelY+TITLE_H+TAB_H+60
 		// "Unlimited" button
 		int ubx = panelX + 12;
-		int uby = panelY + TITLE_H + TAB_H + 102;
+		int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
 		int ubw = (W - 24);
 		int ubh = 16;
 		boolean ubHover = inside(mx, my, ubx, uby, ubw, ubh);
@@ -247,13 +283,19 @@ public class SearchScreen extends Screen {
 		g.drawString(this.font, s, ubx + (ubw - sw) / 2, uby + 4, TEXT_PRIMARY, false);
 
 		// Help text
-		int hy = panelY + TITLE_H + TAB_H + 130;
+		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
 		g.drawString(this.font, "Scan radius: " + cfg.scanRadius + " chunks",
 				cx, hy, TEXT_PRIMARY, false);
-		g.drawString(this.font, "Tip: drag the title bar to move me.",
-				cx, hy + 12, TEXT_SECONDARY, false);
-		g.drawString(this.font, "Press your hotkey to toggle this menu.",
-				cx, hy + 22, TEXT_SECONDARY, false);
+		String singleHint = cfg.singleMode
+				? ("Single: " + shortBlockId(cfg.singleBlock))
+				: "Single mode OFF — see '1 BLOCK' tab to pick";
+		g.drawString(this.font, singleHint, cx, hy + 12, TEXT_SECONDARY, false);
+	}
+
+	private static String shortBlockId(String id) {
+		if (id == null || id.isEmpty()) return "<none>";
+		int colon = id.indexOf(':');
+		return colon >= 0 ? id.substring(colon + 1) : id;
 	}
 
 	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
@@ -272,6 +314,7 @@ public class SearchScreen extends Screen {
 		int y1 = panelY + H - 4;
 		g.fill(x0, y0, x1, y1, 0xFF14141A);
 		Set<String> sel = activeSelection();
+		String single = (tab == Tab.SINGLE) ? ConfigManager.get().singleBlock : null;
 
 		int rowsVisible = (y1 - y0) / ROW_H;
 		int total = filtered.size();
@@ -285,9 +328,17 @@ public class SearchScreen extends Screen {
 			int ry = y0 + i * ROW_H;
 			boolean hover = inside(mx, my, x0, ry, x1 - x0, ROW_H);
 			if (hover) g.fill(x0, ry, x1, ry + ROW_H, 0xFF242430);
-			boolean on = sel.contains(item.id());
-			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
-			g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
+			boolean on = (sel != null)
+					? sel.contains(item.id())
+					: item.id().equals(single);
+			if (tab == Tab.SINGLE) {
+				// Radio indicator: filled circle when chosen.
+				g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
+				g.fill(x0 + 6, ry + 4, x0 + 12, ry + 10, on ? 0xFF66FF66 : 0xFF1A1A22);
+			} else {
+				g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
+				g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
+			}
 			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
 			// Truncate to fit
 			int maxW = x1 - (x0 + 18) - 4;
@@ -310,8 +361,16 @@ public class SearchScreen extends Screen {
 
 		// Footer info
 		int sy = y1 - 10;
-		String info = "selected " + sel.size() + "  |  showing " + total
-				+ (tab == Tab.BLOCKS ? " blocks" : " entities");
+		String info;
+		if (tab == Tab.SINGLE) {
+			SearchConfig cfg = ConfigManager.get();
+			info = (cfg.singleMode ? "mode ON " : "mode OFF ")
+					+ "|  picked: " + shortBlockId(cfg.singleBlock)
+					+ "  |  showing " + total;
+		} else {
+			info = "selected " + (sel == null ? 0 : sel.size()) + "  |  showing " + total
+					+ (tab == Tab.BLOCKS ? " blocks" : " entities");
+		}
 		g.drawString(this.font, info, panelX + 6, sy, TEXT_SECONDARY, false);
 	}
 
@@ -337,21 +396,23 @@ public class SearchScreen extends Screen {
 		// Tab strip
 		if (my >= panelY + TITLE_H && my < panelY + TITLE_H + TAB_H
 				&& mx >= panelX && mx < panelX + W) {
-			int tabW = W / 3;
+			Tab[] tabs = Tab.values();
+			int tabCount = tabs.length;
+			int tabW = W / tabCount;
 			int idx = (int) ((mx - panelX) / tabW);
-			if (idx >= 0 && idx < 3) {
-				tab = Tab.values()[idx];
-				refreshFilter();
-				updateWidgetVisibility();
-				return true;
-			}
+			if (idx < 0) idx = 0;
+			if (idx >= tabCount) idx = tabCount - 1;
+			tab = tabs[idx];
+			refreshFilter();
+			updateWidgetVisibility();
+			return true;
 		}
 
 		if (tab == Tab.SETTINGS) {
 			SearchConfig cfg = ConfigManager.get();
 			int cx = panelX + 12;
 			int cy = panelY + TITLE_H + TAB_H + 6;
-			int row = 18;
+			int row = SETTINGS_ROW_H;
 			if (inside((int) mx, (int) my, cx, cy + row * 0, W - 24, 14)) {
 				cfg.enabled = !cfg.enabled;
 				ConfigManager.save();
@@ -372,9 +433,14 @@ public class SearchScreen extends Screen {
 				ConfigManager.save();
 				return true;
 			}
+			if (inside((int) mx, (int) my, cx, cy + row * 4, W - 24, 14)) {
+				cfg.singleMode = !cfg.singleMode;
+				ConfigManager.save();
+				return true;
+			}
 			// Unlimited button
 			int ubx = panelX + 12;
-			int uby = panelY + TITLE_H + TAB_H + 102;
+			int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
 			int ubw = (W - 24);
 			int ubh = 16;
 			if (inside((int) mx, (int) my, ubx, uby, ubw, ubh)) {
@@ -384,7 +450,7 @@ public class SearchScreen extends Screen {
 				return true;
 			}
 			// Scan radius row at hy line (clickable +/- region)
-			int hy = panelY + TITLE_H + TAB_H + 130;
+			int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
 			if (inside((int) mx, (int) my, cx, hy, W - 24, 10)) {
 				// Cycle: 4 -> 6 -> 8 -> 10 -> 12 -> 16 -> 4
 				int[] cycle = {4, 6, 8, 10, 12, 16};
@@ -398,7 +464,7 @@ public class SearchScreen extends Screen {
 				return true;
 			}
 		} else {
-			// List checkbox click
+			// List click
 			int x0 = panelX + 4;
 			int y0 = panelY + TITLE_H + TAB_H + 22;
 			int x1 = panelX + W - 4;
@@ -409,10 +475,18 @@ public class SearchScreen extends Screen {
 				int idx = row + listScroll;
 				if (row >= 0 && row < rowsVisible && idx >= 0 && idx < filtered.size()) {
 					Item item = filtered.get(idx);
-					Set<String> sel = activeSelection();
-					if (sel.contains(item.id())) sel.remove(item.id());
-					else sel.add(item.id());
-					ConfigManager.save();
+					if (tab == Tab.SINGLE) {
+						SearchConfig cfg = ConfigManager.get();
+						cfg.singleBlock = item.id();
+						ConfigManager.save();
+					} else {
+						Set<String> sel = activeSelection();
+						if (sel != null) {
+							if (sel.contains(item.id())) sel.remove(item.id());
+							else sel.add(item.id());
+							ConfigManager.save();
+						}
+					}
 					return true;
 				}
 			}

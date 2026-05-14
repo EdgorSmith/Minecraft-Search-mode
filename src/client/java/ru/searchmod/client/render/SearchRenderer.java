@@ -14,12 +14,19 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
 import ru.searchmod.client.scan.ScanResult;
 import ru.searchmod.client.scan.SearchScanner;
 
 public final class SearchRenderer {
+	/** Behind-camera margin: a block whose projection along the camera-forward axis
+	 *  is less than this many blocks is treated as "behind" and culled. Keeps a small
+	 *  grace zone so targets right next to the player aren't dropped on jitter. */
+	private static final float BEHIND_MARGIN = 1.5f;
+
 	private SearchRenderer() {}
 
 	public static void register() {
@@ -46,6 +53,17 @@ public final class SearchRenderer {
 		PoseStack ps = ctx.matrices();
 		Vec3 camPos = cam.pos;
 
+		// Camera-forward vector in world space: orientation * (0, 0, -1).
+		// Used for a cheap "is target behind the camera" cull. A real frustum cull
+		// would also clip the sides, but the bulk of the savings come from skipping
+		// the half of all targets that are behind the player.
+		Vector3f forward = null;
+		Quaternionf orient = cam.orientation;
+		if (orient != null) {
+			forward = new Vector3f(0f, 0f, -1f);
+			orient.transform(forward);
+		}
+
 		ps.pushPose();
 		ps.translate(-camPos.x, -camPos.y, -camPos.z);
 
@@ -53,46 +71,54 @@ public final class SearchRenderer {
 		VertexConsumer lineConsumer = consumers.getBuffer(renderType);
 		Matrix4f mat = ps.last().pose();
 
-		// Camera-space eye position is (0,0,0) after the translate above? No — we translated so world coords become camera-relative.
-		// So the camera itself is at camPos in world coords, i.e. (camPos - camPos) = (0,0,0) in this transformed space.
+		// After the ps.translate() above, world coords become camera-relative. The
+		// camera itself sits at (camPos - camPos) = (0,0,0), but we still need the
+		// world-space camera origin to build tracer lines.
 		double ex = camPos.x;
 		double ey = camPos.y;
 		double ez = camPos.z;
 
-		if (cfg.boxes) {
+		boolean drawBoxes = cfg.boxes;
+		boolean drawTracers = cfg.tracers;
+
+		if (drawBoxes || drawTracers) {
+			Minecraft mc = drawTracers ? Minecraft.getInstance() : null;
+			float tickDelta = (mc != null) ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(true) : 0f;
+
 			for (ScanResult.BlockTarget bt : result.blocks) {
-				AABB box = new AABB(bt.pos()).inflate(0.002); // tiny inflate so it sits outside the block faces
-				ShapeRenderer.renderLineBox(ps.last(), lineConsumer, box,
-						bt.r(), bt.g(), bt.b(), 1.0f);
+				double cx = bt.pos().getX() + 0.5;
+				double cy = bt.pos().getY() + 0.5;
+				double cz = bt.pos().getZ() + 0.5;
+				if (forward != null && isBehindCamera(forward, cx, cy, cz, ex, ey, ez)) continue;
+				if (drawBoxes) {
+					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, bt.box(),
+							bt.r(), bt.g(), bt.b(), 1.0f);
+				}
+				if (drawTracers) {
+					drawLine(lineConsumer, mat, ex, ey, ez, cx, cy, cz,
+							bt.r(), bt.g(), bt.b(), 1.0f);
+				}
 			}
+
 			for (ScanResult.EntityTarget et : result.entities) {
 				Entity e = et.entity();
 				if (e == null || !e.isAlive()) continue;
-				AABB box = e.getBoundingBox().inflate(0.02);
-				ShapeRenderer.renderLineBox(ps.last(), lineConsumer, box,
-						et.r(), et.g(), et.b(), 1.0f);
-			}
-		}
-
-		if (cfg.tracers) {
-			Minecraft mc = Minecraft.getInstance();
-			float tickDelta = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
-
-			for (ScanResult.BlockTarget bt : result.blocks) {
-				double tx = bt.pos().getX() + 0.5;
-				double ty = bt.pos().getY() + 0.5;
-				double tz = bt.pos().getZ() + 0.5;
-				drawLine(lineConsumer, mat, ex, ey, ez, tx, ty, tz,
-						bt.r(), bt.g(), bt.b(), 1.0f);
-			}
-			for (ScanResult.EntityTarget et : result.entities) {
-				Entity e = et.entity();
-				if (e == null || !e.isAlive()) continue;
-				double tx = lerp(tickDelta, e.xOld, e.getX());
-				double ty = lerp(tickDelta, e.yOld, e.getY()) + e.getBbHeight() * 0.5;
-				double tz = lerp(tickDelta, e.zOld, e.getZ());
-				drawLine(lineConsumer, mat, ex, ey, ez, tx, ty, tz,
-						et.r(), et.g(), et.b(), 1.0f);
+				AABB entBox = e.getBoundingBox().inflate(0.02);
+				double ecX = (entBox.minX + entBox.maxX) * 0.5;
+				double ecY = (entBox.minY + entBox.maxY) * 0.5;
+				double ecZ = (entBox.minZ + entBox.maxZ) * 0.5;
+				if (forward != null && isBehindCamera(forward, ecX, ecY, ecZ, ex, ey, ez)) continue;
+				if (drawBoxes) {
+					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, entBox,
+							et.r(), et.g(), et.b(), 1.0f);
+				}
+				if (drawTracers) {
+					double tx = lerp(tickDelta, e.xOld, e.getX());
+					double ty = lerp(tickDelta, e.yOld, e.getY()) + e.getBbHeight() * 0.5;
+					double tz = lerp(tickDelta, e.zOld, e.getZ());
+					drawLine(lineConsumer, mat, ex, ey, ez, tx, ty, tz,
+							et.r(), et.g(), et.b(), 1.0f);
+				}
 			}
 		}
 
@@ -102,6 +128,16 @@ public final class SearchRenderer {
 		if (consumers instanceof MultiBufferSource.BufferSource buffer) {
 			buffer.endBatch(renderType);
 		}
+	}
+
+	private static boolean isBehindCamera(Vector3f forward,
+										   double wx, double wy, double wz,
+										   double cx, double cy, double cz) {
+		double dx = wx - cx;
+		double dy = wy - cy;
+		double dz = wz - cz;
+		double dot = forward.x * dx + forward.y * dy + forward.z * dz;
+		return dot < -BEHIND_MARGIN;
 	}
 
 	private static double lerp(float t, double a, double b) {
