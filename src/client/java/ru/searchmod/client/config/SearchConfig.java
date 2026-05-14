@@ -25,6 +25,15 @@ public class SearchConfig {
 	/** Chunk scan radius (capped by render distance and MAX_BLOCK_SCAN_RADIUS). */
 	public int scanRadius = 8;
 
+	/**
+	 * "1 block" mode — when {@code true}, ignores {@link #selectedBlocks} and instead
+	 * scans only for {@link #singleBlock}, highlighting only the single closest match.
+	 * Entity scanning is unaffected. Mutually exclusive with the regular multi-block list.
+	 */
+	public boolean singleMode = false;
+	/** Block id used when {@link #singleMode} is true (e.g. {@code "minecraft:diamond_ore"}). */
+	public String singleBlock = "minecraft:diamond_ore";
+
 	/** GUI window position (persisted between sessions). */
 	public int guiX = 40;
 	public int guiY = 40;
