@@ -5,12 +5,14 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShapeRenderer;
 import net.minecraft.client.renderer.state.CameraRenderState;
 import net.minecraft.client.renderer.state.LevelRenderState;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -50,6 +52,13 @@ public final class SearchRenderer {
 		MultiBufferSource consumers = ctx.consumers();
 		if (consumers == null) return;
 
+		// Live client level for the freshness check. Always on by design: a block that
+		// was mined / replaced (or whose chunk unloaded) must drop from the ESP the
+		// instant it changes, without waiting for the next 1-second scan. If the level
+		// is unavailable for any reason we skip the freshness check rather than risk
+		// hiding all targets.
+		ClientLevel clientLevel = Minecraft.getInstance().level;
+
 		PoseStack ps = ctx.matrices();
 		Vec3 camPos = cam.pos;
 
@@ -82,14 +91,21 @@ public final class SearchRenderer {
 		boolean drawTracers = cfg.tracers;
 
 		if (drawBoxes || drawTracers) {
-			Minecraft mc = drawTracers ? Minecraft.getInstance() : null;
-			float tickDelta = (mc != null) ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(true) : 0f;
+			float tickDelta = drawTracers
+					? Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(true)
+					: 0f;
 
 			for (ScanResult.BlockTarget bt : result.blocks) {
 				double cx = bt.pos().getX() + 0.5;
 				double cy = bt.pos().getY() + 0.5;
 				double cz = bt.pos().getZ() + 0.5;
 				if (forward != null && isBehindCamera(forward, cx, cy, cz, ex, ey, ez)) continue;
+				// Mined / replaced block? Drop it immediately — even if the scanner
+				// still has the stale entry. Always on, no toggle.
+				if (clientLevel != null) {
+					BlockState live = clientLevel.getBlockState(bt.pos());
+					if (live.getBlock() != bt.block()) continue;
+				}
 				if (drawBoxes) {
 					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, bt.box(),
 							bt.r(), bt.g(), bt.b(), 1.0f);
