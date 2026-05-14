@@ -9,6 +9,11 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.tags.ItemTags;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
@@ -78,9 +83,16 @@ public final class AutoMiner {
 	/** Per-tick micro-jitter on yaw/pitch (deg, +/-) when humanize is on. */
 	private static final float HUMANIZE_JITTER_DEG = 0.4f;
 
+	/** Min attack scale (0..1) before we'll launch a melee hit. <1 wastes the cooldown. */
+	private static final float ATTACK_COOLDOWN_THRESHOLD = 0.95f;
+	/** Melee reach — keep slightly under 3.0 so we don't get rejected by server-side reach check. */
+	private static final double MELEE_REACH = 2.9;
+	/** Cache Direction.values() once — the JDK clones the backing array on every call. */
+	private static final Direction[] DIRS = Direction.values();
+
 	private static final Random RNG = new Random();
 
-	private enum State { IDLE, ROTATE, APPROACH, MINE, SWAP_PICK, NO_PICK, PAUSE }
+	private enum State { IDLE, ROTATE, APPROACH, MINE, SWAP_PICK, NO_PICK, PAUSE, COMBAT }
 
 	private static State state = State.IDLE;
 	private static BlockPos currentTarget = null;
@@ -88,6 +100,9 @@ public final class AutoMiner {
 	private static Direction currentFace = Direction.UP;
 	private static int pauseTicksRemaining = 0;
 	private static int noPickChatCooldown = 0;
+	private static int hazardChatCooldown = 0;
+	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
+	private static LivingEntity combatTarget = null;
 	/** Set to true while the autominer is actively writing the player's input record.
 	 *  Used by other tick handlers (if any) to avoid stomping our input. */
 	private static volatile boolean drivingInput = false;
@@ -119,6 +134,21 @@ public final class AutoMiner {
 		}
 
 		if (noPickChatCooldown > 0) noPickChatCooldown--;
+		if (hazardChatCooldown > 0) hazardChatCooldown--;
+
+		// Self-defense — if a hostile mob is close, drop everything and fight first.
+		// We refresh the threat target every tick so a closer / more threatening mob
+		// takes priority over the current one.
+		if (cfg.autoMineFight) {
+			LivingEntity threat = findThreateningMob(level, player, cfg.autoMineCombatRange);
+			if (threat != null) {
+				combatTarget = threat;
+				handleCombat(mc, player, level, gm, cfg);
+				return;
+			}
+			// Threat passed — drop the combat target and fall through to normal mining.
+			combatTarget = null;
+		}
 
 		// Acquire target every tick from the scanner. We always re-pick the latest
 		// nearest match — if a closer one becomes available mid-mining, we'd rather
@@ -225,6 +255,33 @@ public final class AutoMiner {
 					&& Math.abs(currentTarget.getX() + 0.5 - player.getX()) < 0.8
 					&& Math.abs(currentTarget.getZ() + 0.5 - player.getZ()) < 0.8;
 
+			// Hazard check: forward step would land in lava or drop too far. Override
+			// the forward impulse with sneak so the player doesn't yeet themselves into
+			// the void. We don't try to clever-route around — just stop and warn.
+			boolean dangerousForward = cfg.autoMineAvoidHazards
+					&& canWalk && !sneakDown
+					&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+			if (dangerousForward) {
+				if (hazardChatCooldown == 0) {
+					player.displayClientMessage(
+							Component.literal("[AutoMiner] Path blocked by lava / fall"),
+							true);
+					hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
+				}
+				player.input.keyPresses = new Input(
+						false, false, false, false,
+						false,
+						/* shift */ true,
+						false);
+				drivingInput = true;
+				if (miningTarget != null) {
+					gm.stopDestroyBlock();
+					miningTarget = null;
+				}
+				state = State.APPROACH;
+				return;
+			}
+
 			player.input.keyPresses = new Input(
 					/* forward */ canWalk && !sneakDown,
 					/* backward */ false,
@@ -276,6 +333,175 @@ public final class AutoMiner {
 		state = State.MINE;
 	}
 
+	/* ===== combat ===== */
+
+	/**
+	 * Locate the closest hostile mob that's a real threat to the player. We consider
+	 * "hostile" = instance of {@link Enemy}, and "threat" = either within close
+	 * proximity OR explicitly targeting the player via {@link Mob#getTarget()}.
+	 * Returns {@code null} if no threats found within {@code maxRange}.
+	 */
+	private static LivingEntity findThreateningMob(ClientLevel level, LocalPlayer player, float maxRange) {
+		double maxSq = maxRange * maxRange;
+		LivingEntity best = null;
+		double bestSq = Double.MAX_VALUE;
+		for (Entity e : level.entitiesForRendering()) {
+			if (!(e instanceof LivingEntity le) || !le.isAlive()) continue;
+			if (!(le instanceof Enemy)) continue;
+			double dSq = le.distanceToSqr(player);
+			if (dSq > maxSq) continue;
+			boolean targetingUs = (le instanceof Mob m) && m.getTarget() == player;
+			// Within 4 blocks any hostile is a threat regardless of getTarget()
+			// (creepers, mob spawners, server-throttled AI all skip the target field
+			// but they will damage us if we stand here).
+			boolean closeEnough = dSq <= 16.0;
+			if (!targetingUs && !closeEnough) continue;
+			if (dSq < bestSq) {
+				bestSq = dSq;
+				best = le;
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * Combat tick: ensure we have a sword equipped, smoothly rotate toward the mob,
+	 * and swing on the regular attack cooldown when in melee reach. Mirrors
+	 * vanilla left-click semantics so it behaves like a player would.
+	 */
+	private static void handleCombat(Minecraft mc, LocalPlayer player, ClientLevel level,
+									 MultiPlayerGameMode gm, SearchConfig cfg) {
+		LivingEntity mob = combatTarget;
+		if (mob == null || !mob.isAlive()) {
+			combatTarget = null;
+			return;
+		}
+
+		// If we were mid-mining, stop — the breaking progress dies the moment we
+		// look away anyway, and we don't want server-side break events firing while
+		// the player is supposedly swinging at a mob.
+		if (miningTarget != null) {
+			gm.stopDestroyBlock();
+			miningTarget = null;
+		}
+
+		// Swap to best sword (if any). We don't bail out if there's no sword —
+		// fists are still useful, just slower.
+		trySwapToSword(player);
+
+		Vec3 eye = player.getEyePosition();
+		Vec3 mobAim = mob.getEyePosition();
+		float wantYaw = yawTo(eye, mobAim);
+		float wantPitch = pitchTo(eye, mobAim);
+		applyHumanRotation(player, wantYaw, wantPitch, cfg);
+
+		float yawErr = wrapDeg(wantYaw - player.getYRot());
+		float pitchErr = wantPitch - player.getXRot();
+		double dSq = mob.distanceToSqr(player);
+		boolean inMelee = dSq <= MELEE_REACH * MELEE_REACH;
+
+		// Stand still, brief sneak so we don't sprint-knockback ourselves into lava
+		// or off a ledge while flailing. Approach with forward impulse if out of reach.
+		player.input.keyPresses = new Input(
+				/* forward */ !inMelee && Math.abs(yawErr) <= WALK_AIM_DEG,
+				/* backward */ false,
+				/* left */ false,
+				/* right */ false,
+				/* jump */ false,
+				/* shift */ false,
+				/* sprint */ false);
+		drivingInput = true;
+
+		state = State.COMBAT;
+
+		if (!inMelee) return;
+		if (Math.abs(yawErr) > AIM_OK_DEG || Math.abs(pitchErr) > AIM_OK_DEG) return;
+
+		// Attack cooldown: only swing when the cooldown bar is full — wasting it
+		// halves damage and also looks like a hack-client to most anti-cheats.
+		if (player.getAttackStrengthScale(0f) < ATTACK_COOLDOWN_THRESHOLD) return;
+
+		gm.attack(player, mob);
+		player.swing(InteractionHand.MAIN_HAND);
+		player.resetAttackStrengthTicker();
+	}
+
+	/** Switch to the best sword in the hotbar, if any. Returns true if a sword is now selected. */
+	private static boolean trySwapToSword(LocalPlayer player) {
+		Inventory inv = player.getInventory();
+		int currentSlot = inv.getSelectedSlot();
+		ItemStack held = inv.getItem(currentSlot);
+		if (held != null && !held.isEmpty() && held.is(ItemTags.SWORDS)) return true;
+
+		int bestSlot = -1;
+		int bestRemaining = -1;
+		for (int i = 0; i < 9; i++) {
+			ItemStack s = inv.getItem(i);
+			if (s == null || s.isEmpty()) continue;
+			if (!s.is(ItemTags.SWORDS)) continue;
+			int max = s.getMaxDamage();
+			int dmg = s.getDamageValue();
+			int remaining = max > 0 ? (max - dmg) : Integer.MAX_VALUE;
+			if (remaining > bestRemaining) {
+				bestRemaining = remaining;
+				bestSlot = i;
+			}
+		}
+		if (bestSlot < 0) return false;
+		if (bestSlot != currentSlot) inv.setSelectedSlot(bestSlot);
+		return true;
+	}
+
+	/* ===== hazards ===== */
+
+	/**
+	 * True if stepping forward one block would land the player into lava or off a
+	 * cliff with more than {@code safeFall} blocks of empty space below. Used to
+	 * abort APPROACH walking before the player commits suicide-on-rails.
+	 */
+	private static boolean isStepDangerous(ClientLevel level, LocalPlayer player, int safeFall) {
+		double yaw = Math.toRadians(player.getYRot());
+		double fx = -Math.sin(yaw);
+		double fz = Math.cos(yaw);
+		double px = player.getX() + fx;
+		double py = player.getY();
+		double pz = player.getZ() + fz;
+		try {
+			BlockPos feetAhead = BlockPos.containing(px, py + 0.1, pz);
+			BlockPos headAhead = BlockPos.containing(px, py + 1.1, pz);
+			// Lava in either feet or head cell ahead = no-go.
+			if (isLava(level.getBlockState(feetAhead))) return true;
+			if (isLava(level.getBlockState(headAhead))) return true;
+			// Fall check: scan downward from the cell *below* feetAhead. If we see
+			// a solid block within `safeFall` levels we're fine; otherwise it's
+			// a long drop.
+			BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos(
+					feetAhead.getX(), feetAhead.getY() - 1, feetAhead.getZ());
+			int floorYAhead = -1;
+			for (int d = 0; d <= safeFall + 1; d++) {
+				BlockState s = level.getBlockState(cursor);
+				if (isLava(s)) return true;
+				if (!s.isAir() && !s.getCollisionShape(level, cursor).isEmpty()) {
+					floorYAhead = cursor.getY();
+					break;
+				}
+				cursor.move(0, -1, 0);
+			}
+			if (floorYAhead < 0) return true; // nothing solid within safeFall+1 -> abyss
+			int drop = feetAhead.getY() - floorYAhead - 1;
+			return drop > safeFall;
+		} catch (Throwable t) {
+			// On any read failure, prefer caution — don't step into the unknown.
+			SearchMod.LOGGER.debug("isStepDangerous failed", t);
+			return true;
+		}
+	}
+
+	private static boolean isLava(BlockState s) {
+		return !s.getFluidState().isEmpty()
+				&& s.getFluidState().is(net.minecraft.tags.FluidTags.LAVA);
+	}
+
 	/* ===== helpers ===== */
 
 	/** Try to switch the selected hotbar slot to a pickaxe. Returns true on success. */
@@ -315,7 +541,7 @@ public final class AutoMiner {
 		double dz = eye.z - cz;
 		// Among the 6 faces, prefer one with air on the outside (so the breaking
 		// animation isn't hidden) and whose normal best matches the eye direction.
-		for (Direction d : Direction.values()) {
+		for (Direction d : DIRS) {
 			// Skip face if neighbor in that direction isn't passable (we can't see it).
 			BlockPos neighbor = pos.relative(d);
 			try {

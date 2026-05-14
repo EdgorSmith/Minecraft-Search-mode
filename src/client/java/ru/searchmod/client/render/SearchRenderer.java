@@ -23,11 +23,18 @@ import ru.searchmod.client.config.SearchConfig;
 import ru.searchmod.client.scan.ScanResult;
 import ru.searchmod.client.scan.SearchScanner;
 
+import java.util.List;
+
 public final class SearchRenderer {
 	/** Behind-camera margin: a block whose projection along the camera-forward axis
 	 *  is less than this many blocks is treated as "behind" and culled. Keeps a small
 	 *  grace zone so targets right next to the player aren't dropped on jitter. */
 	private static final float BEHIND_MARGIN = 1.5f;
+
+	/** Re-used per frame to avoid allocating Vector3f / Quaternionf on the hot path.
+	 *  Render is only ever called on the main render thread, so a single static
+	 *  instance is fine here. */
+	private static final Vector3f FORWARD_SCRATCH = new Vector3f();
 
 	private SearchRenderer() {}
 
@@ -59,15 +66,10 @@ public final class SearchRenderer {
 		// hiding all targets.
 		ClientLevel clientLevel = Minecraft.getInstance().level;
 
-		// Squared max render distance — anything farther than this from the camera (XZ-plane)
-		// is dropped before being submitted to vertex buffers. Acts as a safety net for two
-		// real cases the scanner can't catch by itself:
-		//   1) Player teleported between the off-thread scan and this render frame; old
-		//      targets are still in latestResult and would otherwise render until the next
-		//      scan tick.
-		//   2) The freshness probe (clientLevel.getBlockState) on a chunk that just
-		//      unloaded returns void air which DOES filter — but if the chunk is in some
-		//      intermediate state we drop on distance alone.
+		// Squared max render distance — anything farther than this from the camera is
+		// dropped before being submitted to vertex buffers. Catches two real cases the
+		// scanner can't catch by itself: (1) player teleported between scan and frame,
+		// (2) freshness probe missed for any reason.
 		double renderDistance = cfg.renderDistanceBlocks > 0
 				? cfg.renderDistanceBlocks
 				: (cfg.scanRadius > 0 ? cfg.scanRadius : 8) * 16.0 + 8.0;
@@ -76,15 +78,19 @@ public final class SearchRenderer {
 		PoseStack ps = ctx.matrices();
 		Vec3 camPos = cam.pos;
 
-		// Camera-forward vector in world space: orientation * (0, 0, -1).
-		// Used for a cheap "is target behind the camera" cull. A real frustum cull
-		// would also clip the sides, but the bulk of the savings come from skipping
-		// the half of all targets that are behind the player.
-		Vector3f forward = null;
+		// Camera-forward vector in world space: orientation * (0, 0, -1). Re-uses a
+		// shared scratch instance to keep this code path allocation-free per frame.
+		// Unpack into local floats so the hot loop never touches the Vector3f again.
+		boolean haveForward = false;
+		float fwdX = 0f, fwdY = 0f, fwdZ = 0f;
 		Quaternionf orient = cam.orientation;
 		if (orient != null) {
-			forward = new Vector3f(0f, 0f, -1f);
-			orient.transform(forward);
+			FORWARD_SCRATCH.set(0f, 0f, -1f);
+			orient.transform(FORWARD_SCRATCH);
+			fwdX = FORWARD_SCRATCH.x;
+			fwdY = FORWARD_SCRATCH.y;
+			fwdZ = FORWARD_SCRATCH.z;
+			haveForward = true;
 		}
 
 		ps.pushPose();
@@ -109,25 +115,26 @@ public final class SearchRenderer {
 					? Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(true)
 					: 0f;
 
-			for (ScanResult.BlockTarget bt : result.blocks) {
-				double cx = bt.pos().getX() + 0.5;
-				double cy = bt.pos().getY() + 0.5;
-				double cz = bt.pos().getZ() + 0.5;
-				if (forward != null && isBehindCamera(forward, cx, cy, cz, ex, ey, ez)) continue;
-				// Distance cap: drop ghost outlines from chunks that were valid when scanned
-				// but are now far away from the camera (player teleported / sprinted between scans).
+			List<ScanResult.BlockTarget> blocks = result.blocks;
+			int nBlocks = blocks.size();
+			for (int i = 0; i < nBlocks; i++) {
+				ScanResult.BlockTarget bt = blocks.get(i);
+				net.minecraft.core.BlockPos pos = bt.pos();
+				double cx = pos.getX() + 0.5;
+				double cy = pos.getY() + 0.5;
+				double cz = pos.getZ() + 0.5;
 				double dxR = cx - ex;
 				double dyR = cy - ey;
 				double dzR = cz - ez;
+				// Distance cap first — cheap, kills the targets that scan radius shouldn't have included.
 				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
-				// Chunk loaded? An unloaded chunk's getBlockState returns void air which
-				// the freshness check below would also catch — but doing hasChunkAt first
-				// is cheaper and avoids touching the unloaded-chunk code path entirely.
-				if (clientLevel != null && !clientLevel.hasChunkAt(bt.pos())) continue;
-				// Mined / replaced block? Drop it immediately — even if the scanner
-				// still has the stale entry. Always on, no toggle.
+				// Behind camera — reuses dxR/dyR/dzR, no extra math.
+				if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
+				// Freshness probe — single getBlockState call covers both "chunk not loaded"
+				// (returns air) and "block mined / replaced". A separate hasChunkAt would
+				// just be a redundant second chunk lookup.
 				if (clientLevel != null) {
-					BlockState live = clientLevel.getBlockState(bt.pos());
+					BlockState live = clientLevel.getBlockState(pos);
 					if (live.getBlock() != bt.block()) continue;
 				}
 				if (drawBoxes) {
@@ -140,14 +147,21 @@ public final class SearchRenderer {
 				}
 			}
 
-			for (ScanResult.EntityTarget et : result.entities) {
+			List<ScanResult.EntityTarget> entTargets = result.entities;
+			int nEnts = entTargets.size();
+			for (int i = 0; i < nEnts; i++) {
+				ScanResult.EntityTarget et = entTargets.get(i);
 				Entity e = et.entity();
 				if (e == null || !e.isAlive()) continue;
 				AABB entBox = e.getBoundingBox().inflate(0.02);
 				double ecX = (entBox.minX + entBox.maxX) * 0.5;
 				double ecY = (entBox.minY + entBox.maxY) * 0.5;
 				double ecZ = (entBox.minZ + entBox.maxZ) * 0.5;
-				if (forward != null && isBehindCamera(forward, ecX, ecY, ecZ, ex, ey, ez)) continue;
+				double dxR = ecX - ex;
+				double dyR = ecY - ey;
+				double dzR = ecZ - ez;
+				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
+				if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
 				if (drawBoxes) {
 					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, entBox,
 							et.r(), et.g(), et.b(), 1.0f);
@@ -168,16 +182,6 @@ public final class SearchRenderer {
 		if (consumers instanceof MultiBufferSource.BufferSource buffer) {
 			buffer.endBatch(renderType);
 		}
-	}
-
-	private static boolean isBehindCamera(Vector3f forward,
-										   double wx, double wy, double wz,
-										   double cx, double cy, double cz) {
-		double dx = wx - cx;
-		double dy = wy - cy;
-		double dz = wz - cz;
-		double dot = forward.x * dx + forward.y * dy + forward.z * dz;
-		return dot < -BEHIND_MARGIN;
 	}
 
 	private static double lerp(float t, double a, double b) {

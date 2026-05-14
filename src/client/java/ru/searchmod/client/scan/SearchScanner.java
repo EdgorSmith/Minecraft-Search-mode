@@ -203,13 +203,18 @@ public final class SearchScanner {
 		if (!job.selectedBlocks.isEmpty()) {
 			if (job.singleMode) {
 				// Single-block fast path: track only the current best (closest) hit.
-				// We still have to scan every section's palette to be sure we found
-				// the closest one — but per-section palette filtering still kicks in,
-				// so for rare ores this scans only a handful of sections.
+				// Chunks are sorted closest-first below so we can early-out per chunk:
+				// if a chunk's nearest-XZ corner is already farther than the current
+				// best hit, no block in that chunk can ever be closer.
+				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
+				ordered.sort((a, b) -> Double.compare(
+						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
+						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
 				ScanResult.BlockTarget[] best = new ScanResult.BlockTarget[]{ null };
 				double[] bestDist = new double[]{ Double.POSITIVE_INFINITY };
 				int scanned = 0;
-				for (LevelChunk chunk : job.chunks) {
+				for (LevelChunk chunk : ordered) {
+					if (chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) > bestDist[0]) break;
 					scanChunkNearest(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, best, bestDist);
 					scanned++;
 					if (scanned > hardCap) break; // defensive — never expected to trigger
@@ -374,6 +379,21 @@ public final class SearchScanner {
 
 	private static AABB makeBox(BlockPos pos) {
 		return new AABB(pos).inflate(BLOCK_BOX_INFLATE);
+	}
+
+	/** Min squared XZ-plane distance from a chunk to the given eye position.
+	 *  Used by the single-mode nearest scan to skip whole chunks that can't possibly
+	 *  contain a closer match than the current best. */
+	private static double chunkXZMinDistSq(ChunkPos cp, double eyeX, double eyeZ) {
+		double minX = cp.getMinBlockX();
+		double maxX = minX + 15.0;
+		double minZ = cp.getMinBlockZ();
+		double maxZ = minZ + 15.0;
+		double clampedX = eyeX < minX ? minX : (eyeX > maxX ? maxX : eyeX);
+		double clampedZ = eyeZ < minZ ? minZ : (eyeZ > maxZ ? maxZ : eyeZ);
+		double dx = eyeX - clampedX;
+		double dz = eyeZ - clampedZ;
+		return dx * dx + dz * dz;
 	}
 
 	private static boolean sectionMaybeHasAny(LevelChunkSection section, Map<Block, float[]> selected) {

@@ -65,6 +65,19 @@ public class SearchConfig {
 	public boolean autoMineAutoSwapPick = true;
 	/** Reach (in blocks, center-to-block-center) at which the autominer stops walking and starts mining. */
 	public float autoMineReach = 4.5f;
+	/**
+	 * If true, the autominer pauses mining and fights back when a hostile mob gets
+	 * within {@link #autoMineCombatRange} blocks: smoothly turns toward the mob,
+	 * switches to the best sword in the hotbar, and attacks on the regular attack
+	 * cooldown until the mob dies / flees, then resumes mining.
+	 */
+	public boolean autoMineFight = true;
+	/** Distance (blocks) at which a hostile mob becomes a fight target. */
+	public float autoMineCombatRange = 8.0f;
+	/** If true, the autominer refuses to walk into lava or off ledges that would cause fall damage. */
+	public boolean autoMineAvoidHazards = true;
+	/** Max number of empty blocks below the next walk step before we consider it an unsafe fall. */
+	public int autoMineSafeFallBlocks = 3;
 
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();
