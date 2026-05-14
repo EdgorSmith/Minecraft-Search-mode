@@ -59,6 +59,20 @@ public final class SearchRenderer {
 		// hiding all targets.
 		ClientLevel clientLevel = Minecraft.getInstance().level;
 
+		// Squared max render distance — anything farther than this from the camera (XZ-plane)
+		// is dropped before being submitted to vertex buffers. Acts as a safety net for two
+		// real cases the scanner can't catch by itself:
+		//   1) Player teleported between the off-thread scan and this render frame; old
+		//      targets are still in latestResult and would otherwise render until the next
+		//      scan tick.
+		//   2) The freshness probe (clientLevel.getBlockState) on a chunk that just
+		//      unloaded returns void air which DOES filter — but if the chunk is in some
+		//      intermediate state we drop on distance alone.
+		double renderDistance = cfg.renderDistanceBlocks > 0
+				? cfg.renderDistanceBlocks
+				: (cfg.scanRadius > 0 ? cfg.scanRadius : 8) * 16.0 + 8.0;
+		double renderDistSq = renderDistance * renderDistance;
+
 		PoseStack ps = ctx.matrices();
 		Vec3 camPos = cam.pos;
 
@@ -100,6 +114,16 @@ public final class SearchRenderer {
 				double cy = bt.pos().getY() + 0.5;
 				double cz = bt.pos().getZ() + 0.5;
 				if (forward != null && isBehindCamera(forward, cx, cy, cz, ex, ey, ez)) continue;
+				// Distance cap: drop ghost outlines from chunks that were valid when scanned
+				// but are now far away from the camera (player teleported / sprinted between scans).
+				double dxR = cx - ex;
+				double dyR = cy - ey;
+				double dzR = cz - ez;
+				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
+				// Chunk loaded? An unloaded chunk's getBlockState returns void air which
+				// the freshness check below would also catch — but doing hasChunkAt first
+				// is cheaper and avoids touching the unloaded-chunk code path entirely.
+				if (clientLevel != null && !clientLevel.hasChunkAt(bt.pos())) continue;
 				// Mined / replaced block? Drop it immediately — even if the scanner
 				// still has the stale entry. Always on, no toggle.
 				if (clientLevel != null) {

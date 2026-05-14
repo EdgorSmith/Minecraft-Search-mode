@@ -1,5 +1,6 @@
 {
   "key.searchmod.open_menu": "Open Search Menu",
   "key.searchmod.toggle_enabled": "Toggle Search Module",
+  "key.searchmod.toggle_automine": "Toggle AutoMiner",
   "category.searchmod": "Search Mod"
 }

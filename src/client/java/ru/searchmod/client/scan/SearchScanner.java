@@ -297,19 +297,26 @@ public final class SearchScanner {
 			// Fast-path: skip whole section if its palette contains none of our blocks.
 			if (!sectionMaybeHasAny(section, selected)) continue;
 			int baseY = (minSectionY + sIdx) * 16;
-			for (int y = 0; y < 16; y++) {
-				for (int z = 0; z < 16; z++) {
-					for (int x = 0; x < 16; x++) {
-						BlockState state = section.getBlockState(x, y, z);
-						Block b = state.getBlock();
-						float[] col = selected.get(b);
-						if (col == null) continue;
-						BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
-						out.add(new ScanResult.BlockTarget(pos, b, makeBox(pos),
-								col[0], col[1], col[2]));
-						if (out.size() >= hardCap) return true;
+			// section.getBlockState reads the palette which the main thread may resize
+			// concurrently. If that happens drop the whole section rather than risk
+			// emitting a target with the wrong block id / wrong coordinates.
+			try {
+				for (int y = 0; y < 16; y++) {
+					for (int z = 0; z < 16; z++) {
+						for (int x = 0; x < 16; x++) {
+							BlockState state = section.getBlockState(x, y, z);
+							Block b = state.getBlock();
+							float[] col = selected.get(b);
+							if (col == null) continue;
+							BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
+							out.add(new ScanResult.BlockTarget(pos, b, makeBox(pos),
+									col[0], col[1], col[2]));
+							if (out.size() >= hardCap) return true;
+						}
 					}
 				}
+			} catch (Throwable t) {
+				// Concurrent mutation — skip this section.
 			}
 		}
 		return false;
@@ -334,28 +341,33 @@ public final class SearchScanner {
 			if (section == null || section.hasOnlyAir()) continue;
 			if (!sectionMaybeHasAny(section, selected)) continue;
 			int baseY = (minSectionY + sIdx) * 16;
-			for (int y = 0; y < 16; y++) {
-				for (int z = 0; z < 16; z++) {
-					for (int x = 0; x < 16; x++) {
-						BlockState state = section.getBlockState(x, y, z);
-						Block b = state.getBlock();
-						float[] col = selected.get(b);
-						if (col == null) continue;
-						int wx = baseX + x;
-						int wy = baseY + y;
-						int wz = baseZ + z;
-						double dx = wx + 0.5 - eyeX;
-						double dy = wy + 0.5 - eyeY;
-						double dz = wz + 0.5 - eyeZ;
-						double d2 = dx * dx + dy * dy + dz * dz;
-						if (d2 < bestDist[0]) {
-							bestDist[0] = d2;
-							BlockPos pos = new BlockPos(wx, wy, wz);
-							best[0] = new ScanResult.BlockTarget(pos, b, makeBox(pos),
-									col[0], col[1], col[2]);
+			// See scanChunk: defensive skip on concurrent palette mutation.
+			try {
+				for (int y = 0; y < 16; y++) {
+					for (int z = 0; z < 16; z++) {
+						for (int x = 0; x < 16; x++) {
+							BlockState state = section.getBlockState(x, y, z);
+							Block b = state.getBlock();
+							float[] col = selected.get(b);
+							if (col == null) continue;
+							int wx = baseX + x;
+							int wy = baseY + y;
+							int wz = baseZ + z;
+							double dx = wx + 0.5 - eyeX;
+							double dy = wy + 0.5 - eyeY;
+							double dz = wz + 0.5 - eyeZ;
+							double d2 = dx * dx + dy * dy + dz * dz;
+							if (d2 < bestDist[0]) {
+								bestDist[0] = d2;
+								BlockPos pos = new BlockPos(wx, wy, wz);
+								best[0] = new ScanResult.BlockTarget(pos, b, makeBox(pos),
+										col[0], col[1], col[2]);
+							}
 						}
 					}
 				}
+			} catch (Throwable t) {
+				// Concurrent mutation — skip this section.
 			}
 		}
 	}

@@ -38,6 +38,34 @@ public class SearchConfig {
 	public int guiX = 40;
 	public int guiY = 40;
 
+	/**
+	 * Max horizontal distance (in blocks) at which scanned blocks are still rendered.
+	 * {@code 0} = auto-derive from {@link #scanRadius} (= {@code scanRadius * 16 + 8}).
+	 * Used by {@link ru.searchmod.client.render.SearchRenderer} as a safety net so a
+	 * stale scan result (chunk just unloaded, or the player teleported between scan
+	 * ticks) cannot ghost-paint outlines far from where the player actually is.
+	 */
+	public int renderDistanceBlocks = 0;
+
+	/* ===== AutoMiner ===== */
+	/** Master toggle for the AutoMiner module. */
+	public boolean autoMine = false;
+	/**
+	 * If true, the autominer adds easing + per-tick micro-jitter on yaw/pitch and short
+	 * randomized pauses before starting/finishing a block — looks closer to a human.
+	 * If false, rotates strictly with no jitter, with the speed cap still applied.
+	 */
+	public boolean autoMineHumanize = true;
+	/**
+	 * Max yaw delta (degrees) the autominer is allowed to apply per client tick.
+	 * Capped to keep rotation human-paced. Pitch uses {@code yawSpeed * 0.7}.
+	 */
+	public float autoMineYawSpeed = 8.0f;
+	/** Switch to next pickaxe in the hotbar when the current main-hand item is not a pickaxe. */
+	public boolean autoMineAutoSwapPick = true;
+	/** Reach (in blocks, center-to-block-center) at which the autominer stops walking and starts mining. */
+	public float autoMineReach = 4.5f;
+
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();
 		c.selectedBlocks.add("minecraft:diamond_ore");
