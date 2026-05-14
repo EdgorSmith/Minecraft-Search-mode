@@ -68,8 +68,8 @@ public class SearchScreen extends Screen {
 
 	/** Vertical spacing for a settings row. */
 	private static final int SETTINGS_ROW_H = 18;
-	/** Number of toggle rows in the SETTINGS tab (Module/Tracers/Boxes/X-Ray/SingleMode). */
-	private static final int SETTINGS_TOGGLE_COUNT = 5;
+	/** Number of toggle rows in the SETTINGS tab (Module/Tracers/Boxes/X-Ray/SingleMode/AutoMine). */
+	private static final int SETTINGS_TOGGLE_COUNT = 6;
 	/**
 	 * Offset (from top of content area = panelY + TITLE_H + TAB_H) of the limit slider.
 	 * Leaves enough room for the toggle rows and a small gap for the "Limit:" label.
@@ -265,6 +265,7 @@ public class SearchScreen extends Screen {
 		drawToggleRow(g, cx, cy + row * 2, mx, my, "Outline boxes",  cfg.boxes);
 		drawToggleRow(g, cx, cy + row * 3, mx, my, "X-Ray (through walls)", cfg.xray);
 		drawToggleRow(g, cx, cy + row * 4, mx, my, "Single block (1) mode", cfg.singleMode);
+		drawToggleRow(g, cx, cy + row * 5, mx, my, "Auto Miner (B)", cfg.autoMine);
 
 		// Limit label (above slider)
 		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
@@ -435,6 +436,11 @@ public class SearchScreen extends Screen {
 			}
 			if (inside((int) mx, (int) my, cx, cy + row * 4, W - 24, 14)) {
 				cfg.singleMode = !cfg.singleMode;
+				ConfigManager.save();
+				return true;
+			}
+			if (inside((int) mx, (int) my, cx, cy + row * 5, W - 24, 14)) {
+				cfg.autoMine = !cfg.autoMine;
 				ConfigManager.save();
 				return true;
 			}

@@ -1,5 +1,6 @@
 {
   "key.searchmod.open_menu": "Открыть меню Search",
   "key.searchmod.toggle_enabled": "Вкл/выкл модуль Search",
+  "key.searchmod.toggle_automine": "Вкл/выкл Автомайнер",
   "category.searchmod": "Search Mod"
 }

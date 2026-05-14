@@ -7,6 +7,7 @@ import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.resources.ResourceLocation;
 import org.lwjgl.glfw.GLFW;
+import ru.searchmod.client.automine.AutoMiner;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.gui.SearchScreen;
 import ru.searchmod.client.render.SearchRenderer;
@@ -16,6 +17,7 @@ public class SearchModClient implements ClientModInitializer {
 
 	private static KeyMapping openMenuKey;
 	private static KeyMapping toggleEnabledKey;
+	private static KeyMapping toggleAutoMineKey;
 
 	@Override
 	public void onInitializeClient() {
@@ -36,6 +38,12 @@ public class SearchModClient implements ClientModInitializer {
 				GLFW.GLFW_KEY_G,
 				category));
 
+		toggleAutoMineKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+				"key.searchmod.toggle_automine",
+				InputConstants.Type.KEYSYM,
+				GLFW.GLFW_KEY_B,
+				category));
+
 		ClientTickEvents.END_CLIENT_TICK.register(mc -> {
 			while (openMenuKey.consumeClick()) {
 				if (mc.screen == null) {
@@ -46,7 +54,11 @@ public class SearchModClient implements ClientModInitializer {
 				ConfigManager.get().enabled = !ConfigManager.get().enabled;
 				ConfigManager.save();
 			}
+			while (toggleAutoMineKey.consumeClick()) {
+				AutoMiner.toggle();
+			}
 			SearchScanner.onClientTick(mc);
+			AutoMiner.onClientTick(mc);
 		});
 
 		SearchRenderer.register();

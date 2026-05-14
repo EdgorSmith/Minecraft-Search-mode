@@ -203,13 +203,18 @@ public final class SearchScanner {
 		if (!job.selectedBlocks.isEmpty()) {
 			if (job.singleMode) {
 				// Single-block fast path: track only the current best (closest) hit.
-				// We still have to scan every section's palette to be sure we found
-				// the closest one — but per-section palette filtering still kicks in,
-				// so for rare ores this scans only a handful of sections.
+				// Chunks are sorted closest-first below so we can early-out per chunk:
+				// if a chunk's nearest-XZ corner is already farther than the current
+				// best hit, no block in that chunk can ever be closer.
+				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
+				ordered.sort((a, b) -> Double.compare(
+						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
+						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
 				ScanResult.BlockTarget[] best = new ScanResult.BlockTarget[]{ null };
 				double[] bestDist = new double[]{ Double.POSITIVE_INFINITY };
 				int scanned = 0;
-				for (LevelChunk chunk : job.chunks) {
+				for (LevelChunk chunk : ordered) {
+					if (chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) > bestDist[0]) break;
 					scanChunkNearest(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, best, bestDist);
 					scanned++;
 					if (scanned > hardCap) break; // defensive — never expected to trigger
@@ -297,19 +302,26 @@ public final class SearchScanner {
 			// Fast-path: skip whole section if its palette contains none of our blocks.
 			if (!sectionMaybeHasAny(section, selected)) continue;
 			int baseY = (minSectionY + sIdx) * 16;
-			for (int y = 0; y < 16; y++) {
-				for (int z = 0; z < 16; z++) {
-					for (int x = 0; x < 16; x++) {
-						BlockState state = section.getBlockState(x, y, z);
-						Block b = state.getBlock();
-						float[] col = selected.get(b);
-						if (col == null) continue;
-						BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
-						out.add(new ScanResult.BlockTarget(pos, b, makeBox(pos),
-								col[0], col[1], col[2]));
-						if (out.size() >= hardCap) return true;
+			// section.getBlockState reads the palette which the main thread may resize
+			// concurrently. If that happens drop the whole section rather than risk
+			// emitting a target with the wrong block id / wrong coordinates.
+			try {
+				for (int y = 0; y < 16; y++) {
+					for (int z = 0; z < 16; z++) {
+						for (int x = 0; x < 16; x++) {
+							BlockState state = section.getBlockState(x, y, z);
+							Block b = state.getBlock();
+							float[] col = selected.get(b);
+							if (col == null) continue;
+							BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
+							out.add(new ScanResult.BlockTarget(pos, b, makeBox(pos),
+									col[0], col[1], col[2]));
+							if (out.size() >= hardCap) return true;
+						}
 					}
 				}
+			} catch (Throwable t) {
+				// Concurrent mutation — skip this section.
 			}
 		}
 		return false;
@@ -334,34 +346,54 @@ public final class SearchScanner {
 			if (section == null || section.hasOnlyAir()) continue;
 			if (!sectionMaybeHasAny(section, selected)) continue;
 			int baseY = (minSectionY + sIdx) * 16;
-			for (int y = 0; y < 16; y++) {
-				for (int z = 0; z < 16; z++) {
-					for (int x = 0; x < 16; x++) {
-						BlockState state = section.getBlockState(x, y, z);
-						Block b = state.getBlock();
-						float[] col = selected.get(b);
-						if (col == null) continue;
-						int wx = baseX + x;
-						int wy = baseY + y;
-						int wz = baseZ + z;
-						double dx = wx + 0.5 - eyeX;
-						double dy = wy + 0.5 - eyeY;
-						double dz = wz + 0.5 - eyeZ;
-						double d2 = dx * dx + dy * dy + dz * dz;
-						if (d2 < bestDist[0]) {
-							bestDist[0] = d2;
-							BlockPos pos = new BlockPos(wx, wy, wz);
-							best[0] = new ScanResult.BlockTarget(pos, b, makeBox(pos),
-									col[0], col[1], col[2]);
+			// See scanChunk: defensive skip on concurrent palette mutation.
+			try {
+				for (int y = 0; y < 16; y++) {
+					for (int z = 0; z < 16; z++) {
+						for (int x = 0; x < 16; x++) {
+							BlockState state = section.getBlockState(x, y, z);
+							Block b = state.getBlock();
+							float[] col = selected.get(b);
+							if (col == null) continue;
+							int wx = baseX + x;
+							int wy = baseY + y;
+							int wz = baseZ + z;
+							double dx = wx + 0.5 - eyeX;
+							double dy = wy + 0.5 - eyeY;
+							double dz = wz + 0.5 - eyeZ;
+							double d2 = dx * dx + dy * dy + dz * dz;
+							if (d2 < bestDist[0]) {
+								bestDist[0] = d2;
+								BlockPos pos = new BlockPos(wx, wy, wz);
+								best[0] = new ScanResult.BlockTarget(pos, b, makeBox(pos),
+										col[0], col[1], col[2]);
+							}
 						}
 					}
 				}
+			} catch (Throwable t) {
+				// Concurrent mutation — skip this section.
 			}
 		}
 	}
 
 	private static AABB makeBox(BlockPos pos) {
 		return new AABB(pos).inflate(BLOCK_BOX_INFLATE);
+	}
+
+	/** Min squared XZ-plane distance from a chunk to the given eye position.
+	 *  Used by the single-mode nearest scan to skip whole chunks that can't possibly
+	 *  contain a closer match than the current best. */
+	private static double chunkXZMinDistSq(ChunkPos cp, double eyeX, double eyeZ) {
+		double minX = cp.getMinBlockX();
+		double maxX = minX + 15.0;
+		double minZ = cp.getMinBlockZ();
+		double maxZ = minZ + 15.0;
+		double clampedX = eyeX < minX ? minX : (eyeX > maxX ? maxX : eyeX);
+		double clampedZ = eyeZ < minZ ? minZ : (eyeZ > maxZ ? maxZ : eyeZ);
+		double dx = eyeX - clampedX;
+		double dz = eyeZ - clampedZ;
+		return dx * dx + dz * dz;
 	}
 
 	private static boolean sectionMaybeHasAny(LevelChunkSection section, Map<Block, float[]> selected) {
