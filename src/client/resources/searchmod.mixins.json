@@ -4,7 +4,10 @@
   "package": "ru.searchmod.client.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "RenderPipelinesAccessor"
+    "RenderPipelinesAccessor",
+    "ClientInputAccessor",
+    "KeyboardInputMixin",
+    "BlockMixin"
   ],
   "injectors": {
     "defaultRequire": 1

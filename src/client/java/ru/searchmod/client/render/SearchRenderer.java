@@ -36,6 +36,17 @@ public final class SearchRenderer {
 	 *  instance is fine here. */
 	private static final Vector3f FORWARD_SCRATCH = new Vector3f();
 
+	/** Frames between full freshness checks of the block-alive flags. With the
+	 *  default vsync of ~60 FPS this means we re-validate every block target
+	 *  ~10 times per second, which is fast enough that a mined block disappears
+	 *  in &lt; 100 ms while costing roughly 6x less work per frame than the
+	 *  previous "check every frame" implementation. */
+	private static final int FRESHNESS_INTERVAL_FRAMES = 6;
+
+	/** Increments once per render call. Used to schedule the freshness check
+	 *  (see {@link #FRESHNESS_INTERVAL_FRAMES}). */
+	private static long frameCounter;
+
 	private SearchRenderer() {}
 
 	public static void register() {
@@ -51,6 +62,10 @@ public final class SearchRenderer {
 		ScanResult result = SearchScanner.getResult();
 		if (result.blocks.isEmpty() && result.entities.isEmpty()) return;
 
+		boolean drawBoxes = cfg.boxes;
+		boolean drawTracers = cfg.tracers;
+		if (!drawBoxes && !drawTracers) return;
+
 		LevelRenderState state = ctx.worldState();
 		if (state == null) return;
 		CameraRenderState cam = state.cameraRenderState;
@@ -59,12 +74,21 @@ public final class SearchRenderer {
 		MultiBufferSource consumers = ctx.consumers();
 		if (consumers == null) return;
 
-		// Live client level for the freshness check. Always on by design: a block that
-		// was mined / replaced (or whose chunk unloaded) must drop from the ESP the
-		// instant it changes, without waiting for the next 1-second scan. If the level
-		// is unavailable for any reason we skip the freshness check rather than risk
-		// hiding all targets.
-		ClientLevel clientLevel = Minecraft.getInstance().level;
+		// Cache the Minecraft instance — used multiple times below.
+		Minecraft mc = Minecraft.getInstance();
+
+		// Live client level for the freshness check. A block that was mined / replaced
+		// (or whose chunk unloaded) must drop from the ESP without waiting for the
+		// next 1-second scan. We throttle this check to once per {@link #FRESHNESS_INTERVAL_FRAMES}
+		// frames; in-between frames reuse cached alive flags from {@link ScanResult#blockAlive}.
+		ClientLevel clientLevel = mc.level;
+
+		long frame = ++frameCounter;
+		boolean refreshAlive = clientLevel != null
+				&& (frame % FRESHNESS_INTERVAL_FRAMES == 0);
+		if (refreshAlive) {
+			refreshBlockAliveFlags(result, clientLevel);
+		}
 
 		// Squared max render distance — anything farther than this from the camera is
 		// dropped before being submitted to vertex buffers. Catches two real cases the
@@ -107,72 +131,64 @@ public final class SearchRenderer {
 		double ey = camPos.y;
 		double ez = camPos.z;
 
-		boolean drawBoxes = cfg.boxes;
-		boolean drawTracers = cfg.tracers;
+		float tickDelta = drawTracers
+				? mc.getDeltaTracker().getGameTimeDeltaPartialTick(true)
+				: 0f;
 
-		if (drawBoxes || drawTracers) {
-			float tickDelta = drawTracers
-					? Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(true)
-					: 0f;
-
-			List<ScanResult.BlockTarget> blocks = result.blocks;
-			int nBlocks = blocks.size();
-			for (int i = 0; i < nBlocks; i++) {
-				ScanResult.BlockTarget bt = blocks.get(i);
-				net.minecraft.core.BlockPos pos = bt.pos();
-				double cx = pos.getX() + 0.5;
-				double cy = pos.getY() + 0.5;
-				double cz = pos.getZ() + 0.5;
-				double dxR = cx - ex;
-				double dyR = cy - ey;
-				double dzR = cz - ez;
-				// Distance cap first — cheap, kills the targets that scan radius shouldn't have included.
-				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
-				// Behind camera — reuses dxR/dyR/dzR, no extra math.
-				if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
-				// Freshness probe — single getBlockState call covers both "chunk not loaded"
-				// (returns air) and "block mined / replaced". A separate hasChunkAt would
-				// just be a redundant second chunk lookup.
-				if (clientLevel != null) {
-					BlockState live = clientLevel.getBlockState(pos);
-					if (live.getBlock() != bt.block()) continue;
-				}
-				if (drawBoxes) {
-					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, bt.box(),
-							bt.r(), bt.g(), bt.b(), 1.0f);
-				}
-				if (drawTracers) {
-					drawLine(lineConsumer, mat, ex, ey, ez, cx, cy, cz,
-							bt.r(), bt.g(), bt.b(), 1.0f);
-				}
+		List<ScanResult.BlockTarget> blocks = result.blocks;
+		boolean[] alive = result.blockAlive;
+		int nBlocks = blocks.size();
+		for (int i = 0; i < nBlocks; i++) {
+			if (!alive[i]) continue;
+			ScanResult.BlockTarget bt = blocks.get(i);
+			net.minecraft.core.BlockPos pos = bt.pos();
+			double cx = pos.getX() + 0.5;
+			double cy = pos.getY() + 0.5;
+			double cz = pos.getZ() + 0.5;
+			double dxR = cx - ex;
+			double dyR = cy - ey;
+			double dzR = cz - ez;
+			// Distance cap first — cheap, kills the targets that scan radius shouldn't have included.
+			if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
+			// Behind camera — reuses dxR/dyR/dzR, no extra math.
+			if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
+			if (drawBoxes) {
+				ShapeRenderer.renderLineBox(ps.last(), lineConsumer, bt.box(),
+						bt.r(), bt.g(), bt.b(), 1.0f);
 			}
+			if (drawTracers) {
+				drawLine(lineConsumer, mat, ex, ey, ez, cx, cy, cz,
+						bt.r(), bt.g(), bt.b(), 1.0f);
+			}
+		}
 
-			List<ScanResult.EntityTarget> entTargets = result.entities;
-			int nEnts = entTargets.size();
-			for (int i = 0; i < nEnts; i++) {
-				ScanResult.EntityTarget et = entTargets.get(i);
-				Entity e = et.entity();
-				if (e == null || !e.isAlive()) continue;
+		List<ScanResult.EntityTarget> entTargets = result.entities;
+		int nEnts = entTargets.size();
+		for (int i = 0; i < nEnts; i++) {
+			ScanResult.EntityTarget et = entTargets.get(i);
+			Entity e = et.entity();
+			if (e == null || !e.isAlive()) continue;
+			// Cull on the cheap (entity center) before allocating an AABB. Using
+			// getX/Y/Z avoids the per-call defensive copy that AABB.inflate makes.
+			double ecX = e.getX();
+			double ecY = e.getY() + e.getBbHeight() * 0.5;
+			double ecZ = e.getZ();
+			double dxR = ecX - ex;
+			double dyR = ecY - ey;
+			double dzR = ecZ - ez;
+			if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
+			if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
+			if (drawBoxes) {
 				AABB entBox = e.getBoundingBox().inflate(0.02);
-				double ecX = (entBox.minX + entBox.maxX) * 0.5;
-				double ecY = (entBox.minY + entBox.maxY) * 0.5;
-				double ecZ = (entBox.minZ + entBox.maxZ) * 0.5;
-				double dxR = ecX - ex;
-				double dyR = ecY - ey;
-				double dzR = ecZ - ez;
-				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
-				if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
-				if (drawBoxes) {
-					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, entBox,
-							et.r(), et.g(), et.b(), 1.0f);
-				}
-				if (drawTracers) {
-					double tx = lerp(tickDelta, e.xOld, e.getX());
-					double ty = lerp(tickDelta, e.yOld, e.getY()) + e.getBbHeight() * 0.5;
-					double tz = lerp(tickDelta, e.zOld, e.getZ());
-					drawLine(lineConsumer, mat, ex, ey, ez, tx, ty, tz,
-							et.r(), et.g(), et.b(), 1.0f);
-				}
+				ShapeRenderer.renderLineBox(ps.last(), lineConsumer, entBox,
+						et.r(), et.g(), et.b(), 1.0f);
+			}
+			if (drawTracers) {
+				double tx = lerp(tickDelta, e.xOld, e.getX());
+				double ty = lerp(tickDelta, e.yOld, e.getY()) + e.getBbHeight() * 0.5;
+				double tz = lerp(tickDelta, e.zOld, e.getZ());
+				drawLine(lineConsumer, mat, ex, ey, ez, tx, ty, tz,
+						et.r(), et.g(), et.b(), 1.0f);
 			}
 		}
 
@@ -181,6 +197,29 @@ public final class SearchRenderer {
 		// Eagerly flush our pass so depth state from later passes can't affect it.
 		if (consumers instanceof MultiBufferSource.BufferSource buffer) {
 			buffer.endBatch(renderType);
+		}
+	}
+
+	/**
+	 * Walk every block target and update its alive flag against the live world. A
+	 * block is alive iff the world still reports the same {@link net.minecraft.world.level.block.Block}
+	 * at its position. Unloaded chunks return air, so they naturally flip alive to
+	 * false as well. Called at most once per {@link #FRESHNESS_INTERVAL_FRAMES} frames.
+	 */
+	private static void refreshBlockAliveFlags(ScanResult result, ClientLevel level) {
+		List<ScanResult.BlockTarget> blocks = result.blocks;
+		boolean[] alive = result.blockAlive;
+		int n = blocks.size();
+		for (int i = 0; i < n; i++) {
+			ScanResult.BlockTarget bt = blocks.get(i);
+			try {
+				BlockState live = level.getBlockState(bt.pos());
+				alive[i] = live.getBlock() == bt.block();
+			} catch (Throwable t) {
+				// Defensive — if we can't read state, prefer hiding the box rather than
+				// rendering a stale target.
+				alive[i] = false;
+			}
 		}
 	}
 

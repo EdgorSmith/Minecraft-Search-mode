@@ -7,6 +7,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -18,11 +19,10 @@ import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -58,6 +58,13 @@ public final class SearchScanner {
 
 	private static volatile ScanResult latestResult = ScanResult.empty();
 	private static int tickCounter = 0;
+
+	/** Cache of color arrays keyed by registry-id string. Filled on first lookup
+	 *  and never invalidated (color is a pure function of the id). Avoids creating
+	 *  a fresh {@code float[3]} for every scan hit — under "REMOVE LIMIT" with a
+	 *  common block selected this used to allocate {@literal ~10 000} arrays/sec.
+	 *  ConcurrentHashMap because the scan thread is the primary writer/reader. */
+	private static final Map<String, float[]> COLOR_CACHE = new ConcurrentHashMap<>(64);
 
 	private static final AtomicBoolean scanInFlight = new AtomicBoolean(false);
 	private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -118,29 +125,44 @@ public final class SearchScanner {
 		// IdentityHashMap: Block instances are registry singletons; identity comparison
 		// is faster than HashMap's hash + equals on a non-final Object.hashCode.
 		Map<Block, float[]> selectedBlockMap = new IdentityHashMap<>();
-		boolean singleMode = cfg.singleMode;
-		if (singleMode) {
-			String id = cfg.singleBlock;
-			if (id != null && !id.isEmpty()) {
-				ResourceLocation rl = ResourceLocation.tryParse(id);
-				if (rl != null) {
-					Block b = BuiltInRegistries.BLOCK.getValue(rl);
-					if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-						selectedBlockMap.put(b, colorForId(id));
-					}
-				}
+		// Multi-block selection (BLOCKS tab) ALWAYS contributes to the scan, regardless
+		// of {@link SearchConfig#singleMode}. Earlier behavior gated the multi list off
+		// in single-mode, which broke the "main" highlight for any user that toggled
+		// SingleMode on at any point — even if they later re-checked blocks in the
+		// BLOCKS tab, nothing rendered.
+		for (String id : cfg.selectedBlocks) {
+			ResourceLocation rl = ResourceLocation.tryParse(id);
+			if (rl == null) continue;
+			Block b = BuiltInRegistries.BLOCK.getValue(rl);
+			if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
+				selectedBlockMap.put(b, colorForId(id));
 			}
-		} else {
-			for (String id : cfg.selectedBlocks) {
-				ResourceLocation rl = ResourceLocation.tryParse(id);
-				if (rl == null) continue;
+		}
+		// If single-mode is active, *also* include the picked block from the 1-BLOCK tab.
+		// In single-mode we still take the nearest-only fast path inside runScan(),
+		// but we now run it over the union of multi + single, so SingleMode acts as a
+		// rendering-style hint ("show me only the closest match") rather than as a
+		// completely independent scan mode.
+		boolean singleMode = cfg.singleMode;
+		if (cfg.singleBlock != null && !cfg.singleBlock.isEmpty()) {
+			ResourceLocation rl = ResourceLocation.tryParse(cfg.singleBlock);
+			if (rl != null) {
 				Block b = BuiltInRegistries.BLOCK.getValue(rl);
 				if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-					selectedBlockMap.put(b, colorForId(id));
+					selectedBlockMap.putIfAbsent(b, colorForId(cfg.singleBlock));
 				}
 			}
 		}
-		Set<String> selectedEntityIds = new HashSet<>(cfg.selectedEntities);
+		// Resolve selected entity ids to EntityType references once per scan. The
+		// scan loop then compares by EntityType identity instead of building a
+		// ResourceLocation string per entity per scan tick.
+		Map<EntityType<?>, float[]> selectedEntityMap = new IdentityHashMap<>();
+		for (String id : cfg.selectedEntities) {
+			ResourceLocation rl = ResourceLocation.tryParse(id);
+			if (rl == null) continue;
+			EntityType<?> t = BuiltInRegistries.ENTITY_TYPE.getValue(rl);
+			if (t != null) selectedEntityMap.put(t, colorForId(id));
+		}
 
 		int viewDistance = mc.options.getEffectiveRenderDistance();
 		int configured = cfg.scanRadius > 0 ? cfg.scanRadius : 8;
@@ -159,16 +181,19 @@ public final class SearchScanner {
 		}
 
 		// Snapshot entities to iterate off-thread. Iterable.iterator() on a Level's entity
-		// view from another thread is unsafe; copy now.
+		// view from another thread is unsafe; copy now. Pre-filter by selected types on
+		// the main thread so the background scan only sees entities it actually cares
+		// about (real wins when the world has many entities but only a couple selected).
 		List<Entity> entities = new ArrayList<>();
-		if (!selectedEntityIds.isEmpty()) {
+		if (!selectedEntityMap.isEmpty()) {
 			for (Entity e : level.entitiesForRendering()) {
-				if (e != null) entities.add(e);
+				if (e == null) continue;
+				if (selectedEntityMap.containsKey(e.getType())) entities.add(e);
 			}
 		}
 
 		int limit = cfg.limit;
-		return new ScanJob(chunks, entities, selectedBlockMap, selectedEntityIds,
+		return new ScanJob(chunks, entities, selectedBlockMap, selectedEntityMap,
 				eyeX, eyeY, eyeZ, limit, singleMode);
 	}
 
@@ -176,7 +201,7 @@ public final class SearchScanner {
 			List<LevelChunk> chunks,
 			List<Entity> entities,
 			Map<Block, float[]> selectedBlocks,
-			Set<String> selectedEntities,
+			Map<EntityType<?>, float[]> selectedEntities,
 			double eyeX,
 			double eyeY,
 			double eyeZ,
@@ -221,8 +246,20 @@ public final class SearchScanner {
 				}
 				if (best[0] != null) blockHits.add(best[0]);
 			} else {
+				// Multi-mode: scan chunks **closest-first** so that when we hit
+				// {@code hardCap} (which happens for "common" selections like stone
+				// at large radii), the kept matches are the NEAR ones — not whichever
+				// chunk happened to come first in (dz, dx) iteration. Without this,
+				// a player with limit=64 in a 16-chunk radius would see ores from
+				// the far corner of the scanned cube instead of from right next to
+				// them. The cost is a single O(C log C) sort over loaded chunks,
+				// which is negligible vs the per-block scan inside.
+				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
+				ordered.sort((a, b) -> Double.compare(
+						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
+						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
 				outer:
-				for (LevelChunk chunk : job.chunks) {
+				for (LevelChunk chunk : ordered) {
 					if (scanChunk(chunk, job.selectedBlocks, blockHits, hardCap)) {
 						break outer;
 					}
@@ -234,11 +271,11 @@ public final class SearchScanner {
 		if (!job.selectedEntities.isEmpty()) {
 			for (Entity e : job.entities) {
 				if (e == null || !e.isAlive()) continue;
-				ResourceLocation typeId = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
-				if (typeId == null) continue;
-				String id = typeId.toString();
-				if (!job.selectedEntities.contains(id)) continue;
-				float[] col = colorForId(id);
+				// Identity lookup on EntityType — entity types are registry singletons.
+				// Skips the per-entity ResourceLocation registry-key lookup + toString()
+				// + HashSet.contains the original code did.
+				float[] col = job.selectedEntities.get(e.getType());
+				if (col == null) continue;
 				entityHits.add(new ScanResult.EntityTarget(e, col[0], col[1], col[2]));
 				if (entityHits.size() >= hardCap) break;
 			}
@@ -413,11 +450,15 @@ public final class SearchScanner {
 		return dx * dx + dy * dy + dz * dz;
 	}
 
-	/** Deterministic per-id color (HSV from hash). */
+	/** Deterministic per-id color (HSV from hash). Cached — see {@link #COLOR_CACHE}. */
 	public static float[] colorForId(String id) {
+		float[] cached = COLOR_CACHE.get(id);
+		if (cached != null) return cached;
 		int hash = id.hashCode();
 		float hue = ((hash & 0xFFFF) / (float) 0xFFFF);
-		return hsvToRgb(hue, 0.85f, 1.0f);
+		float[] computed = hsvToRgb(hue, 0.85f, 1.0f);
+		float[] prev = COLOR_CACHE.putIfAbsent(id, computed);
+		return prev != null ? prev : computed;
 	}
 
 	private static float[] hsvToRgb(float h, float s, float v) {

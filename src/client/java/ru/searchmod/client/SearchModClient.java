@@ -11,6 +11,7 @@ import ru.searchmod.client.automine.AutoMiner;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.gui.SearchScreen;
 import ru.searchmod.client.render.SearchRenderer;
+import ru.searchmod.client.render.xray.XRayHider;
 import ru.searchmod.client.scan.SearchScanner;
 
 public class SearchModClient implements ClientModInitializer {
@@ -59,6 +60,7 @@ public class SearchModClient implements ClientModInitializer {
 			}
 			SearchScanner.onClientTick(mc);
 			AutoMiner.onClientTick(mc);
+			XRayHider.refresh();
 		});
 
 		SearchRenderer.register();

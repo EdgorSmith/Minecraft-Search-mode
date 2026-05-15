@@ -20,6 +20,13 @@ public class SearchConfig {
 	public boolean boxes = true;
 	/** If true — render through walls (no depth test). */
 	public boolean xray = true;
+	/**
+	 * "X-Ray Hide" mode: every block that isn't in {@link #selectedBlocks} (or
+	 * {@link #singleBlock}) has its faces culled at chunk-mesh time, so the world
+	 * becomes transparent except for the selected blocks. Separate from {@link #xray},
+	 * which only controls whether the ESP outlines are drawn through walls.
+	 */
+	public boolean xrayHideOthers = false;
 	/** Combined target limit. 1..1000, or unlimited when -1. */
 	public int limit = 64;
 	/** Chunk scan radius (capped by render distance and MAX_BLOCK_SCAN_RADIUS). */
