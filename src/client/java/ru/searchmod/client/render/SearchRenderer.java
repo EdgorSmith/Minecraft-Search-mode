@@ -44,6 +44,8 @@ public final class SearchRenderer {
 	private SearchRenderer() {}
 
 	public static void register() {
+		// Force-load custom render type class so its pipeline is registered before MC compiles pipelines.
+		SearchRenderTypes.touch();
 		WorldRenderEvents.AFTER_ENTITIES.register(SearchRenderer::render);
 	}
 
@@ -99,7 +101,7 @@ public final class SearchRenderer {
 		ps.pushPose();
 		ps.translate(-camPos.x, -camPos.y, -camPos.z);
 
-		RenderType renderType = RenderType.LINES;
+		RenderType renderType = SearchRenderTypes.lines(cfg.xray);
 		VertexConsumer lineConsumer = consumers.getBuffer(renderType);
 		Matrix4f mat = ps.last().pose();
 
