@@ -18,8 +18,6 @@ public class SearchConfig {
 	public boolean tracers = true;
 	/** If true — draw outline box around each target. */
 	public boolean boxes = true;
-	/** If true — render through walls (no depth test). */
-	public boolean xray = true;
 	/** Combined target limit. 1..1000, or unlimited when -1. */
 	public int limit = 64;
 	/** Chunk scan radius (capped by render distance and MAX_BLOCK_SCAN_RADIUS). */
@@ -78,6 +76,15 @@ public class SearchConfig {
 	public boolean autoMineAvoidHazards = true;
 	/** Max number of empty blocks below the next walk step before we consider it an unsafe fall. */
 	public int autoMineSafeFallBlocks = 3;
+	/**
+	 * If true, the autominer also breaks intervening blocks (stone/dirt) so it can dig a
+	 * tunnel toward an ore target instead of just standing in place when blocked. Also
+	 * enables a 1:1 staircase pattern when the target is significantly below the player.
+	 * Recommended ON for AFK ore farming.
+	 */
+	public boolean autoMineTunnel = true;
+	/** Max vertical depth (blocks below feet) the staircase descent is willing to dig. Safety guard. */
+	public int autoMineMaxDescent = 64;
 
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();

@@ -31,6 +31,11 @@ public final class SearchRenderer {
 	 *  grace zone so targets right next to the player aren't dropped on jitter. */
 	private static final float BEHIND_MARGIN = 1.5f;
 
+	/** Distance (blocks) ahead of the camera at which tracer lines begin. The MC perspective
+	 *  near-clip plane is ~0.05, so a line starting exactly at the camera (view-space origin)
+	 *  gets clipped before it even reaches the pixel shader and the tracer is invisible. */
+	private static final double TRACER_START_OFFSET = 0.2;
+
 	/** Re-used per frame to avoid allocating Vector3f / Quaternionf on the hot path.
 	 *  Render is only ever called on the main render thread, so a single static
 	 *  instance is fine here. */
@@ -39,8 +44,6 @@ public final class SearchRenderer {
 	private SearchRenderer() {}
 
 	public static void register() {
-		// Force-load custom render type class so its pipeline is registered before MC compiles pipelines.
-		SearchRenderTypes.touch();
 		WorldRenderEvents.AFTER_ENTITIES.register(SearchRenderer::render);
 	}
 
@@ -96,16 +99,18 @@ public final class SearchRenderer {
 		ps.pushPose();
 		ps.translate(-camPos.x, -camPos.y, -camPos.z);
 
-		RenderType renderType = SearchRenderTypes.lines(cfg.xray);
+		RenderType renderType = RenderType.LINES;
 		VertexConsumer lineConsumer = consumers.getBuffer(renderType);
 		Matrix4f mat = ps.last().pose();
 
 		// After the ps.translate() above, world coords become camera-relative. The
-		// camera itself sits at (camPos - camPos) = (0,0,0), but we still need the
-		// world-space camera origin to build tracer lines.
-		double ex = camPos.x;
-		double ey = camPos.y;
-		double ez = camPos.z;
+		// camera itself sits at (camPos - camPos) = (0,0,0). For tracers we offset the
+		// start by TRACER_START_OFFSET along the camera-forward vector so the very first
+		// vertex sits in front of the near clip plane (~0.05) — otherwise the line is
+		// entirely clipped and the user sees no tracer at all.
+		double ex = camPos.x + (haveForward ? fwdX * TRACER_START_OFFSET : 0.0);
+		double ey = camPos.y + (haveForward ? fwdY * TRACER_START_OFFSET : 0.0) - 0.1;
+		double ez = camPos.z + (haveForward ? fwdZ * TRACER_START_OFFSET : 0.0);
 
 		boolean drawBoxes = cfg.boxes;
 		boolean drawTracers = cfg.tracers;

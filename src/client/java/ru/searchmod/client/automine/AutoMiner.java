@@ -17,7 +17,10 @@ import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import ru.searchmod.SearchMod;
 import ru.searchmod.client.config.ConfigManager;
@@ -28,60 +31,63 @@ import ru.searchmod.client.scan.SearchScanner;
 import java.util.Random;
 
 /**
- * Client-side AutoMiner: drives the local player toward the nearest selected block
- * and breaks it, with human-paced rotation, auto-jump, and hotbar pickaxe swap.
+ * Client-side AutoMiner for AFK ore farming.
+ *
+ * <h2>What it does</h2>
+ * <ul>
+ *   <li>Reads the nearest selected block from {@link SearchScanner} and digs a tunnel to it.</li>
+ *   <li>Breaks intervening blocks (stone/dirt/etc.) so it can actually reach the ore — not
+ *       just stare at it through a wall like the previous greedy implementation did.</li>
+ *   <li>Cuts a 1:1 staircase down when the target is below the player.</li>
+ *   <li>Yaw is snapped to the cardinal direction nearest the target (N/S/E/W) so tunnels
+ *       come out as clean 1x2 straight lines instead of zig-zagging.</li>
+ *   <li>Auto-swaps to the best pickaxe in the hotbar; falls back to bare hands if absent.</li>
+ *   <li>Pauses mining to fight nearby hostile mobs (sword preferred), then resumes.</li>
+ *   <li>Refuses to step into lava or off ledges taller than {@code autoMineSafeFallBlocks}.</li>
+ * </ul>
  *
  * <h2>State machine</h2>
  * <pre>
- *   IDLE
- *     -> if cfg.autoMine && cfg.singleMode && target != null  -> ROTATE
- *   ROTATE
- *     -> rotate yaw/pitch toward target with cap (deg/tick), human jitter when humanize=true
- *     -> when yaw/pitch error within ~3deg AND distance <= reach  -> MINE
- *     -> when yaw error within ~30deg AND distance > reach        -> APPROACH
- *   APPROACH
- *     -> set forward input, jump when blocked, sneak when target is below feet
- *     -> when distance <= reach  -> ROTATE (re-aim) -> MINE
- *   MINE
- *     -> gameMode.continueDestroyBlock(pos, face)
- *     -> on block-changed (live state != target block)  -> IDLE (rescan next tick)
- *     -> if main-hand not a pickaxe  -> SWAP_PICK
- *   SWAP_PICK
- *     -> find next *_pickaxe in hotbar; selectedSlot = slot
- *     -> if no pickaxe in hotbar  -> NO_PICK (paused, chat once)
+ *   IDLE        — no target / module off
+ *   MINING      — rotating toward a block and breaking it (the "block to mine" may be the
+ *                 actual ore OR an intermediate stone/dirt that's in the way; the tunneling
+ *                 routine in {@link #computeMiningStep} picks which one each tick)
+ *   WALKING     — path forward is clear, walking in cardinal direction toward the target
+ *   COMBAT      — a hostile mob entered combat range, fighting before we resume mining
+ *   NO_PICK     — no pickaxe in hotbar (paused, chat warned)
+ *   HAZARD      — lava / drop ahead (paused, sneaking, chat warned)
  * </pre>
  *
- * <h2>Notes</h2>
- * <ul>
- *   <li>Reads the nearest block from {@link SearchScanner} which already returns one
- *       closest target in single-block mode.</li>
- *   <li>"Pathfinding" is intentionally greedy: walk toward the target and dig
- *       whatever is in the way. A* over a walkable-cell grid is a bigger change and
- *       can come later if greedy is not enough.</li>
- *   <li>Rotation is applied via {@link LocalPlayer#setYRot(float)} / {@link LocalPlayer#setXRot(float)}
- *       on the main thread. Per-tick cap keeps it human-paced (default ~8°/tick =
- *       160°/s at 20tps, matching typical mouse turn rates).</li>
- *   <li>Movement is applied via {@link ClientInput#keyPresses} (an {@link Input}
- *       record), which is what the vanilla camera/keyboard handler writes to.
- *       Player input is restored to {@link Input#EMPTY} when the autominer is idle
- *       so we don't fight WASD.</li>
- * </ul>
+ * <h2>Why it was rewritten</h2>
+ * <p>The previous implementation only ever drove the player toward the scanned ore
+ * coordinates and called {@code gameMode.continueDestroyBlock(orePos, ...)} on the ore
+ * itself — so if any stone was in the way the player would just stare at the ore and
+ * stutter-sneak (because the "below me" sneak heuristic triggered) without ever clearing
+ * a path. The new {@link #computeMiningStep} resolves this by raycasting toward the
+ * target first; if the raycast hits a different block than the ore, that obstacle becomes
+ * the mining target for this tick. When the target is out of reach entirely, a 1x2 tunnel
+ * step is mined in the player's cardinal forward direction.
+ *
+ * <p>Movement is applied via {@link ClientInput#keyPresses} (an {@link Input} record),
+ * which is exactly what the vanilla camera/keyboard handler writes to — input is restored
+ * to {@link Input#EMPTY} the moment the autominer is idle so it doesn't fight WASD.
  *
  * <p>Designed for survival-mode autominer use on singleplayer / friendly servers.
  * Does not bypass anti-cheats — it's input emulation, identical in shape to any
- * autoclicker.
+ * autoclicker. Rotations are speed-capped to keep them human-paced and (optionally)
+ * jittered for additional plausibility.
  */
 public final class AutoMiner {
 	/** Yaw/pitch error (deg) below which we accept aim as "on target". */
-	private static final float AIM_OK_DEG = 3.0f;
+	private static final float AIM_OK_DEG = 4.0f;
 	/** Yaw error (deg) below which we are willing to walk forward toward the target. */
 	private static final float WALK_AIM_DEG = 30.0f;
 	/** Cooldown ticks between repeated "no pickaxe" chat warnings. */
 	private static final int NO_PICK_CHAT_COOLDOWN_TICKS = 20 * 6;
 	/** Pause distribution before/after a block: uniform 0..N ticks (humanize on). */
-	private static final int HUMANIZE_PAUSE_MAX_TICKS = 3;
+	private static final int HUMANIZE_PAUSE_MAX_TICKS = 2;
 	/** Per-tick micro-jitter on yaw/pitch (deg, +/-) when humanize is on. */
-	private static final float HUMANIZE_JITTER_DEG = 0.4f;
+	private static final float HUMANIZE_JITTER_DEG = 0.3f;
 
 	/** Min attack scale (0..1) before we'll launch a melee hit. <1 wastes the cooldown. */
 	private static final float ATTACK_COOLDOWN_THRESHOLD = 0.95f;
@@ -90,14 +96,16 @@ public final class AutoMiner {
 	/** Cache Direction.values() once — the JDK clones the backing array on every call. */
 	private static final Direction[] DIRS = Direction.values();
 
+	/** How far ahead {@link #isStepDangerous} samples lava / drops. */
+	private static final double STEP_LOOKAHEAD = 0.9;
+
 	private static final Random RNG = new Random();
 
-	private enum State { IDLE, ROTATE, APPROACH, MINE, SWAP_PICK, NO_PICK, PAUSE, COMBAT }
+	private enum State { IDLE, MINING, WALKING, COMBAT, NO_PICK, HAZARD }
 
 	private static State state = State.IDLE;
-	private static BlockPos currentTarget = null;
 	private static BlockPos miningTarget = null;
-	private static Direction currentFace = Direction.UP;
+	private static Direction miningFace = Direction.UP;
 	private static int pauseTicksRemaining = 0;
 	private static int noPickChatCooldown = 0;
 	private static int hazardChatCooldown = 0;
@@ -119,16 +127,8 @@ public final class AutoMiner {
 		// Toggling off / unavailable conditions -> stop, restore neutral input.
 		if (!cfg.autoMine || player == null || level == null || gm == null
 				|| mc.screen != null /* GUI open -> don't drive */) {
-			if (drivingInput && player != null && player.input != null) {
-				player.input.keyPresses = Input.EMPTY;
-			}
-			if (gm != null && miningTarget != null) {
-				gm.stopDestroyBlock();
-			}
-			drivingInput = false;
+			releaseControl(player, gm);
 			state = State.IDLE;
-			currentTarget = null;
-			miningTarget = null;
 			pauseTicksRemaining = 0;
 			return;
 		}
@@ -137,8 +137,6 @@ public final class AutoMiner {
 		if (hazardChatCooldown > 0) hazardChatCooldown--;
 
 		// Self-defense — if a hostile mob is close, drop everything and fight first.
-		// We refresh the threat target every tick so a closer / more threatening mob
-		// takes priority over the current one.
 		if (cfg.autoMineFight) {
 			LivingEntity threat = findThreateningMob(level, player, cfg.autoMineCombatRange);
 			if (threat != null) {
@@ -146,48 +144,20 @@ public final class AutoMiner {
 				handleCombat(mc, player, level, gm, cfg);
 				return;
 			}
-			// Threat passed — drop the combat target and fall through to normal mining.
 			combatTarget = null;
 		}
 
-		// Acquire target every tick from the scanner. We always re-pick the latest
-		// nearest match — if a closer one becomes available mid-mining, we'd rather
-		// keep mining the current pos than thrash between targets, so we only
-		// switch when the current pos is no longer a valid match.
+		// Acquire scanner target every tick.
 		ScanResult result = SearchScanner.getResult();
 		ScanResult.BlockTarget nearest = (result != null && !result.blocks.isEmpty())
-				? result.blocks.get(0)  // scanner already sorts by distance
+				? result.blocks.get(0)
 				: null;
+		BlockPos targetPos = nearest == null ? null : nearest.pos();
 
-		// In multi-mode there's no obvious "the target" so we still operate on
-		// blocks[0] (nearest), but make sure the user knows single-mode is the
-		// intended path. We don't refuse to run — that would be more annoying.
-		boolean validCurrent = currentTarget != null
-				&& level.getBlockState(currentTarget).getBlock()
-						== (nearest != null ? nearest.block() : null)
-				&& nearest != null
-				&& currentTarget.equals(nearest.pos());
-		if (!validCurrent) {
-			// Switch target (or release it).
-			if (miningTarget != null) {
-				gm.stopDestroyBlock();
-				miningTarget = null;
-			}
-			currentTarget = nearest == null ? null : nearest.pos();
-			if (cfg.autoMineHumanize && currentTarget != null) {
-				// Brief pause when picking a new target — mimics a human noticing it.
-				pauseTicksRemaining = Math.max(pauseTicksRemaining,
-						RNG.nextInt(HUMANIZE_PAUSE_MAX_TICKS + 1));
-			}
-			state = currentTarget == null ? State.IDLE : State.ROTATE;
-		}
-
-		if (currentTarget == null) {
-			// Nothing to do — restore neutral input.
-			if (drivingInput) {
-				player.input.keyPresses = Input.EMPTY;
-				drivingInput = false;
-			}
+		if (targetPos == null) {
+			// No target — idle. The scanner runs every ~1s so we'll re-evaluate soon.
+			releaseControl(player, gm);
+			state = State.IDLE;
 			return;
 		}
 
@@ -203,14 +173,7 @@ public final class AutoMiner {
 								true);
 						noPickChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 					}
-					if (drivingInput) {
-						player.input.keyPresses = Input.EMPTY;
-						drivingInput = false;
-					}
-					if (miningTarget != null) {
-						gm.stopDestroyBlock();
-						miningTarget = null;
-					}
+					releaseControl(player, gm);
 					state = State.NO_PICK;
 					return;
 				}
@@ -226,17 +189,200 @@ public final class AutoMiner {
 			return;
 		}
 
-		// Aim at the visible face center.
+		// Compute which block to mine THIS tick — could be the actual target or a
+		// stone/dirt obstacle in the path. Returns null if the way is clear and we
+		// should walk forward instead.
+		BlockPos toMine = computeMiningStep(level, player, targetPos, cfg);
+
+		if (toMine == null) {
+			// Path forward is clear — walk in the cardinal direction toward target.
+			walkTowardTarget(player, level, targetPos, gm, cfg);
+			state = State.WALKING;
+			return;
+		}
+
+		mineBlock(player, level, gm, toMine, cfg);
+	}
+
+	/**
+	 * Decide which block the player should be breaking this tick. Logic in priority order:
+	 * <ol>
+	 *   <li>If the ore target is in reach <em>and</em> a raycast from the eye reaches it
+	 *       without hitting a different block first, mine the ore directly.</li>
+	 *   <li>If the raycast hits a different (breakable) block first, mine that obstacle.</li>
+	 *   <li>Otherwise the target is far away — mine the next 1x2 tunnel step (head, then
+	 *       feet) in the cardinal direction toward the target.</li>
+	 *   <li>If the target is more than 1 block below us, also mine the floor square in front
+	 *       so we can step down — this produces a clean 1:1 staircase.</li>
+	 * </ol>
+	 * Returns {@code null} if there's nothing solid in the path; caller should then walk
+	 * forward to close distance.
+	 */
+	private static BlockPos computeMiningStep(ClientLevel level, LocalPlayer player,
+											  BlockPos target, SearchConfig cfg) {
 		Vec3 eye = player.getEyePosition();
-		Vec3 blockCenter = new Vec3(
-				currentTarget.getX() + 0.5,
-				currentTarget.getY() + 0.5,
-				currentTarget.getZ() + 0.5);
-		currentFace = pickFace(level, currentTarget, eye);
+		Vec3 targetCenter = Vec3.atCenterOf(target);
+		double distSq = eye.distanceToSqr(targetCenter);
+		double reach = cfg.autoMineReach;
+
+		// (1) and (2) — target in reach: check if there's a clear line of sight to it.
+		if (distSq <= reach * reach) {
+			BlockHitResult hit;
+			try {
+				hit = level.clip(new ClipContext(eye, targetCenter,
+						ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+			} catch (Throwable t) {
+				// Unlikely but defensive — fall through to tunnel logic on raycast failure.
+				SearchMod.LOGGER.debug("AutoMiner raycast failed", t);
+				hit = null;
+			}
+			if (hit == null || hit.getType() == HitResult.Type.MISS
+					|| hit.getBlockPos().equals(target)) {
+				return target;
+			}
+			// Raycast hit a different block — that's our obstacle.
+			BlockPos obstacle = hit.getBlockPos();
+			BlockState obState = level.getBlockState(obstacle);
+			if (canMine(obState, level, obstacle)) {
+				return obstacle;
+			}
+			// Unbreakable (bedrock etc.) — fall through to tunnel-step logic which will
+			// usually find a different breakable obstacle adjacent to the player.
+		}
+
+		// (3) Tunnel step in cardinal direction toward target.
+		Direction cardinal = cardinalToward(player, target);
+		BlockPos feet = player.blockPosition();
+		BlockPos forwardFeet = feet.relative(cardinal);
+		BlockPos forwardHead = forwardFeet.above();
+
+		// Head first so we can stand up without bonking after the step.
+		BlockState headSt = level.getBlockState(forwardHead);
+		if (isObstacle(headSt) && canMine(headSt, level, forwardHead)) {
+			return forwardHead;
+		}
+		BlockState feetSt = level.getBlockState(forwardFeet);
+		if (isObstacle(feetSt) && canMine(feetSt, level, forwardFeet)) {
+			return forwardFeet;
+		}
+
+		// (4) Staircase: target meaningfully below us and the forward 2x1 is clear → cut
+		// the floor block ahead so we descend one step per cycle. Bounded by the configured
+		// max descent so a runaway scan can't dig us to bedrock.
+		if (cfg.autoMineTunnel) {
+			int dy = target.getY() - feet.getY();
+			if (dy <= -2 && dy >= -Math.abs(cfg.autoMineMaxDescent)) {
+				BlockPos belowFwd = forwardFeet.below();
+				BlockState belowSt = level.getBlockState(belowFwd);
+				if (isObstacle(belowSt) && canMine(belowSt, level, belowFwd)) {
+					return belowFwd;
+				}
+			}
+		}
+
+		// Nothing to mine in the immediate path → caller will walk forward.
+		return null;
+	}
+
+	/** True if a block state is something we'd want to break before stepping into it
+	 *  (solid collision, not air/replaceable/fluid-only). */
+	private static boolean isObstacle(BlockState st) {
+		if (st.isAir()) return false;
+		if (st.canBeReplaced()) return false; // tall grass etc. — walk through it
+		// If it has no collision and isn't a "real" solid block, skip mining it.
+		return !st.getCollisionShape(null, null).isEmpty() || st.isSolid();
+	}
+
+	/** True if the player can actually break this block (not bedrock / barrier / etc.). */
+	private static boolean canMine(BlockState st, ClientLevel level, BlockPos pos) {
+		float hardness = st.getDestroySpeed(level, pos);
+		return hardness >= 0.0f; // -1.0 = unbreakable
+	}
+
+	/** Cardinal direction (N/S/E/W) whose vector best matches the horizontal vector from
+	 *  player to target. Used so tunnels come out as clean 1x2 straight lines instead of
+	 *  zig-zagging on every yaw change. */
+	private static Direction cardinalToward(LocalPlayer player, BlockPos target) {
+		double dx = target.getX() + 0.5 - player.getX();
+		double dz = target.getZ() + 0.5 - player.getZ();
+		if (Math.abs(dx) >= Math.abs(dz)) {
+			return dx >= 0 ? Direction.EAST : Direction.WEST;
+		}
+		return dz >= 0 ? Direction.SOUTH : Direction.NORTH;
+	}
+
+	/** Cardinal-aligned yaw for the given direction (degrees, MC convention:
+	 *  0=S, 90=W, ±180=N, -90=E). */
+	private static float cardinalYaw(Direction d) {
+		return switch (d) {
+			case SOUTH -> 0f;
+			case WEST -> 90f;
+			case NORTH -> 180f;
+			case EAST -> -90f;
+			default -> 0f;
+		};
+	}
+
+	/** Rotate to face the cardinal direction, walk forward (jump if blocked by a slab
+	 *  / step). Refuses to walk into lava or off cliffs taller than safeFallBlocks. */
+	private static void walkTowardTarget(LocalPlayer player, ClientLevel level,
+										  BlockPos target, MultiPlayerGameMode gm, SearchConfig cfg) {
+		Direction cardinal = cardinalToward(player, target);
+		float wantYaw = cardinalYaw(cardinal);
+		applyHumanRotation(player, wantYaw, 0f, cfg);
+
+		float yawErr = wrapDeg(wantYaw - player.getYRot());
+		boolean canWalk = Math.abs(yawErr) <= WALK_AIM_DEG;
+		boolean blocked = canWalk && isBlockedAhead(level, player);
+
+		boolean dangerous = cfg.autoMineAvoidHazards && canWalk
+				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		if (dangerous) {
+			if (hazardChatCooldown == 0) {
+				player.displayClientMessage(
+						Component.literal("[AutoMiner] Path blocked by lava / fall"),
+						true);
+				hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
+			}
+			player.input.keyPresses = new Input(
+					false, false, false, false,
+					false,
+					/* shift */ true,
+					false);
+			drivingInput = true;
+			if (miningTarget != null) {
+				gm.stopDestroyBlock();
+				miningTarget = null;
+			}
+			state = State.HAZARD;
+			return;
+		}
+
+		player.input.keyPresses = new Input(
+				/* forward */ canWalk,
+				/* backward */ false,
+				/* left */ false,
+				/* right */ false,
+				/* jump */ blocked,
+				/* shift */ false,
+				/* sprint */ false);
+		drivingInput = true;
+
+		if (miningTarget != null) {
+			gm.stopDestroyBlock();
+			miningTarget = null;
+		}
+	}
+
+	/** Aim at the given block and call continueDestroyBlock until it breaks. */
+	private static void mineBlock(LocalPlayer player, ClientLevel level,
+								  MultiPlayerGameMode gm, BlockPos pos, SearchConfig cfg) {
+		Vec3 eye = player.getEyePosition();
+		Vec3 blockCenter = Vec3.atCenterOf(pos);
+		Direction face = pickFace(level, pos, eye);
 
 		float wantYaw = yawTo(eye, blockCenter);
 		float wantPitch = pitchTo(eye, blockCenter);
-
 		applyHumanRotation(player, wantYaw, wantPitch, cfg);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
@@ -246,91 +392,84 @@ public final class AutoMiner {
 		boolean inReach = distSq <= reach * reach;
 
 		if (!inReach) {
-			// APPROACH — walk toward target. Allow walking even while still aiming, but
-			// only when the yaw error is within WALK_AIM_DEG (don't strafe sideways).
+			// Block we want to mine is past our reach — close distance while continuing
+			// to face it (no cardinal snap here, we're aiming directly at the block).
 			boolean canWalk = Math.abs(yawErr) <= WALK_AIM_DEG;
 			boolean blocked = canWalk && isBlockedAhead(level, player);
-			// Sneak when target is below us *and* directly under us (mining straight down).
-			boolean sneakDown = currentTarget.getY() < Math.floor(eye.y) - 0.5
-					&& Math.abs(currentTarget.getX() + 0.5 - player.getX()) < 0.8
-					&& Math.abs(currentTarget.getZ() + 0.5 - player.getZ()) < 0.8;
-
-			// Hazard check: forward step would land in lava or drop too far. Override
-			// the forward impulse with sneak so the player doesn't yeet themselves into
-			// the void. We don't try to clever-route around — just stop and warn.
-			boolean dangerousForward = cfg.autoMineAvoidHazards
-					&& canWalk && !sneakDown
+			boolean dangerous = cfg.autoMineAvoidHazards && canWalk
 					&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
-			if (dangerousForward) {
+			if (dangerous) {
 				if (hazardChatCooldown == 0) {
 					player.displayClientMessage(
 							Component.literal("[AutoMiner] Path blocked by lava / fall"),
 							true);
 					hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 				}
-				player.input.keyPresses = new Input(
-						false, false, false, false,
-						false,
-						/* shift */ true,
-						false);
+				player.input.keyPresses = new Input(false, false, false, false,
+						false, /* shift */ true, false);
 				drivingInput = true;
 				if (miningTarget != null) {
 					gm.stopDestroyBlock();
 					miningTarget = null;
 				}
-				state = State.APPROACH;
+				state = State.HAZARD;
 				return;
 			}
-
-			player.input.keyPresses = new Input(
-					/* forward */ canWalk && !sneakDown,
-					/* backward */ false,
-					/* left */ false,
-					/* right */ false,
-					/* jump */ blocked,
-					/* shift */ sneakDown,
-					/* sprint */ false);
+			player.input.keyPresses = new Input(canWalk, false, false, false,
+					blocked, false, false);
 			drivingInput = true;
-
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
 				miningTarget = null;
 			}
-			state = State.APPROACH;
+			state = State.WALKING;
 			return;
 		}
 
-		// In reach: stand still and start/continue mining once aim is close enough.
+		// In reach — stand still and rotate/mine.
 		player.input.keyPresses = Input.EMPTY;
 		drivingInput = true;
 
 		if (Math.abs(yawErr) > AIM_OK_DEG || Math.abs(pitchErr) > AIM_OK_DEG) {
-			state = State.ROTATE;
+			// Still rotating to face the block — don't start swinging yet.
+			state = State.MINING;
 			return;
 		}
 
-		// MINE.
-		BlockState live = level.getBlockState(currentTarget);
+		BlockState live = level.getBlockState(pos);
 		if (live.isAir()) {
-			// Block already gone — release & let next tick pick the new nearest.
+			// Block already broken (probably by us last tick). Release and re-pick next tick.
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
 				miningTarget = null;
 			}
-			state = State.IDLE;
-			currentTarget = null;
 			if (cfg.autoMineHumanize) {
 				pauseTicksRemaining = RNG.nextInt(HUMANIZE_PAUSE_MAX_TICKS + 1);
 			}
+			state = State.IDLE;
 			return;
 		}
-		if (miningTarget == null || !miningTarget.equals(currentTarget)) {
-			gm.startDestroyBlock(currentTarget, currentFace);
-			miningTarget = currentTarget;
+
+		if (miningTarget == null || !miningTarget.equals(pos)) {
+			gm.startDestroyBlock(pos, face);
+			miningTarget = pos;
+			miningFace = face;
 		} else {
-			gm.continueDestroyBlock(currentTarget, currentFace);
+			gm.continueDestroyBlock(pos, face);
 		}
-		state = State.MINE;
+		state = State.MINING;
+	}
+
+	/** Restore neutral input + drop any in-progress break. Called on shutdown / idle. */
+	private static void releaseControl(LocalPlayer player, MultiPlayerGameMode gm) {
+		if (drivingInput && player != null && player.input != null) {
+			player.input.keyPresses = Input.EMPTY;
+		}
+		if (gm != null && miningTarget != null) {
+			gm.stopDestroyBlock();
+		}
+		drivingInput = false;
+		miningTarget = null;
 	}
 
 	/* ===== combat ===== */
@@ -400,8 +539,7 @@ public final class AutoMiner {
 		double dSq = mob.distanceToSqr(player);
 		boolean inMelee = dSq <= MELEE_REACH * MELEE_REACH;
 
-		// Stand still, brief sneak so we don't sprint-knockback ourselves into lava
-		// or off a ledge while flailing. Approach with forward impulse if out of reach.
+		// Stand still, no sneak. Approach with forward impulse if out of reach.
 		player.input.keyPresses = new Input(
 				/* forward */ !inMelee && Math.abs(yawErr) <= WALK_AIM_DEG,
 				/* backward */ false,
@@ -457,24 +595,20 @@ public final class AutoMiner {
 	/**
 	 * True if stepping forward one block would land the player into lava or off a
 	 * cliff with more than {@code safeFall} blocks of empty space below. Used to
-	 * abort APPROACH walking before the player commits suicide-on-rails.
+	 * abort walking before the player commits suicide-on-rails.
 	 */
 	private static boolean isStepDangerous(ClientLevel level, LocalPlayer player, int safeFall) {
 		double yaw = Math.toRadians(player.getYRot());
-		double fx = -Math.sin(yaw);
-		double fz = Math.cos(yaw);
+		double fx = -Math.sin(yaw) * STEP_LOOKAHEAD;
+		double fz = Math.cos(yaw) * STEP_LOOKAHEAD;
 		double px = player.getX() + fx;
 		double py = player.getY();
 		double pz = player.getZ() + fz;
 		try {
 			BlockPos feetAhead = BlockPos.containing(px, py + 0.1, pz);
 			BlockPos headAhead = BlockPos.containing(px, py + 1.1, pz);
-			// Lava in either feet or head cell ahead = no-go.
 			if (isLava(level.getBlockState(feetAhead))) return true;
 			if (isLava(level.getBlockState(headAhead))) return true;
-			// Fall check: scan downward from the cell *below* feetAhead. If we see
-			// a solid block within `safeFall` levels we're fine; otherwise it's
-			// a long drop.
 			BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos(
 					feetAhead.getX(), feetAhead.getY() - 1, feetAhead.getZ());
 			int floorYAhead = -1;
@@ -491,7 +625,6 @@ public final class AutoMiner {
 			int drop = feetAhead.getY() - floorYAhead - 1;
 			return drop > safeFall;
 		} catch (Throwable t) {
-			// On any read failure, prefer caution — don't step into the unknown.
 			SearchMod.LOGGER.debug("isStepDangerous failed", t);
 			return true;
 		}
@@ -539,14 +672,11 @@ public final class AutoMiner {
 		double dx = eye.x - cx;
 		double dy = eye.y - cy;
 		double dz = eye.z - cz;
-		// Among the 6 faces, prefer one with air on the outside (so the breaking
-		// animation isn't hidden) and whose normal best matches the eye direction.
 		for (Direction d : DIRS) {
-			// Skip face if neighbor in that direction isn't passable (we can't see it).
 			BlockPos neighbor = pos.relative(d);
 			try {
-				if (!level.getBlockState(neighbor).isAir()
-						&& !level.getBlockState(neighbor).canBeReplaced()) {
+				BlockState ns = level.getBlockState(neighbor);
+				if (!ns.isAir() && !ns.canBeReplaced()) {
 					// Allow it as a fallback anyway, just penalize.
 					double dot = dx * d.getStepX() + dy * d.getStepY() + dz * d.getStepZ();
 					if (dot - 1.0 > bestDot) {
@@ -597,8 +727,8 @@ public final class AutoMiner {
 
 		// Ease-out: take a smaller fraction of the error when close, so the final
 		// approach feels less robotic. Keep the per-tick cap as a ceiling.
-		float yawStep = clamp(yawErr * 0.35f, -yawCap, yawCap);
-		float pitchStep = clamp(pitchErr * 0.35f, -pitchCap, pitchCap);
+		float yawStep = clamp(yawErr * 0.45f, -yawCap, yawCap);
+		float pitchStep = clamp(pitchErr * 0.45f, -pitchCap, pitchCap);
 
 		if (cfg.autoMineHumanize) {
 			yawStep += (RNG.nextFloat() * 2f - 1f) * HUMANIZE_JITTER_DEG;
@@ -620,12 +750,10 @@ public final class AutoMiner {
 		double yaw = Math.toRadians(player.getYRot());
 		double fx = -Math.sin(yaw);
 		double fz = Math.cos(yaw);
-		// One block ahead at feet height.
 		BlockPos feet = BlockPos.containing(player.getX() + fx, player.getY() + 0.2, player.getZ() + fz);
 		try {
 			BlockState s = level.getBlockState(feet);
 			if (s.isAir()) return false;
-			// Treat anything with a non-empty collision shape at feet as "needs to jump".
 			return !s.getCollisionShape(level, feet).isEmpty();
 		} catch (Throwable t) {
 			SearchMod.LOGGER.debug("isBlockedAhead failed", t);
