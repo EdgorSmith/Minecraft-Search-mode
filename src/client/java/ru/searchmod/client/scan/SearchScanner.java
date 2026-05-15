@@ -125,25 +125,31 @@ public final class SearchScanner {
 		// IdentityHashMap: Block instances are registry singletons; identity comparison
 		// is faster than HashMap's hash + equals on a non-final Object.hashCode.
 		Map<Block, float[]> selectedBlockMap = new IdentityHashMap<>();
-		boolean singleMode = cfg.singleMode;
-		if (singleMode) {
-			String id = cfg.singleBlock;
-			if (id != null && !id.isEmpty()) {
-				ResourceLocation rl = ResourceLocation.tryParse(id);
-				if (rl != null) {
-					Block b = BuiltInRegistries.BLOCK.getValue(rl);
-					if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-						selectedBlockMap.put(b, colorForId(id));
-					}
-				}
+		// Multi-block selection (BLOCKS tab) ALWAYS contributes to the scan, regardless
+		// of {@link SearchConfig#singleMode}. Earlier behavior gated the multi list off
+		// in single-mode, which broke the "main" highlight for any user that toggled
+		// SingleMode on at any point — even if they later re-checked blocks in the
+		// BLOCKS tab, nothing rendered.
+		for (String id : cfg.selectedBlocks) {
+			ResourceLocation rl = ResourceLocation.tryParse(id);
+			if (rl == null) continue;
+			Block b = BuiltInRegistries.BLOCK.getValue(rl);
+			if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
+				selectedBlockMap.put(b, colorForId(id));
 			}
-		} else {
-			for (String id : cfg.selectedBlocks) {
-				ResourceLocation rl = ResourceLocation.tryParse(id);
-				if (rl == null) continue;
+		}
+		// If single-mode is active, *also* include the picked block from the 1-BLOCK tab.
+		// In single-mode we still take the nearest-only fast path inside runScan(),
+		// but we now run it over the union of multi + single, so SingleMode acts as a
+		// rendering-style hint ("show me only the closest match") rather than as a
+		// completely independent scan mode.
+		boolean singleMode = cfg.singleMode;
+		if (cfg.singleBlock != null && !cfg.singleBlock.isEmpty()) {
+			ResourceLocation rl = ResourceLocation.tryParse(cfg.singleBlock);
+			if (rl != null) {
 				Block b = BuiltInRegistries.BLOCK.getValue(rl);
 				if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-					selectedBlockMap.put(b, colorForId(id));
+					selectedBlockMap.putIfAbsent(b, colorForId(cfg.singleBlock));
 				}
 			}
 		}

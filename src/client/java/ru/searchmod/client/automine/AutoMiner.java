@@ -101,6 +101,24 @@ public final class AutoMiner {
 	private static int pauseTicksRemaining = 0;
 	private static int noPickChatCooldown = 0;
 	private static int hazardChatCooldown = 0;
+	/** Ticks the player has been stuck without moving toward the target during APPROACH.
+	 *  When this exceeds {@link #STUCK_TICKS_THRESHOLD}, we switch to digging the block
+	 *  directly in the player's path instead of trying to walk through it. */
+	private static int stuckTicks = 0;
+	private static double lastDistToTarget = Double.POSITIVE_INFINITY;
+	/** While non-null, AutoMiner is mining a path obstacle instead of the actual
+	 *  target. Mining continues until the obstacle is gone, then we re-evaluate. */
+	private static BlockPos pathObstacle = null;
+	private static Direction pathObstacleFace = Direction.UP;
+	/** Published intent for {@link ru.searchmod.client.mixin.KeyboardInputMixin}.
+	 *  Set every tick when AutoMiner wants to drive movement; cleared (null) when
+	 *  AutoMiner is idle or paused so vanilla key handling fully owns the input. */
+	private static volatile net.minecraft.world.entity.player.Input driveInput = null;
+
+	/** APPROACH/no-progress threshold before we treat the path as blocked. */
+	private static final int STUCK_TICKS_THRESHOLD = 12;
+	/** Minimum per-tick distance drop (blocks) that counts as "making progress". */
+	private static final double PROGRESS_EPS = 0.02;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
 	/** Set to true while the autominer is actively writing the player's input record.
@@ -108,6 +126,26 @@ public final class AutoMiner {
 	private static volatile boolean drivingInput = false;
 
 	private AutoMiner() {}
+
+	/**
+	 * Published every client tick when AutoMiner wants to control the local player's
+	 * movement. {@code null} means "hands off, vanilla keyboard owns the input".
+	 *
+	 * <p>Read on the client thread by {@link ru.searchmod.client.mixin.KeyboardInputMixin},
+	 * which runs at the tail of {@link net.minecraft.client.player.KeyboardInput#tick()},
+	 * so the override survives long enough for {@code LocalPlayer.aiStep()} to actually
+	 * see it. Storing the most-recent value here (instead of mutating {@code player.input}
+	 * directly) avoids the stomp where vanilla rebuilds the input from the keymap on
+	 * each tick.
+	 */
+	public static net.minecraft.world.entity.player.Input getDriveInput() {
+		return driveInput;
+	}
+
+	private static void setDrive(net.minecraft.world.entity.player.Input in) {
+		driveInput = in;
+		drivingInput = in != null;
+	}
 
 	/** Called every client tick from {@code SearchModClient}. */
 	public static void onClientTick(Minecraft mc) {
@@ -119,17 +157,17 @@ public final class AutoMiner {
 		// Toggling off / unavailable conditions -> stop, restore neutral input.
 		if (!cfg.autoMine || player == null || level == null || gm == null
 				|| mc.screen != null /* GUI open -> don't drive */) {
-			if (drivingInput && player != null && player.input != null) {
-				player.input.keyPresses = Input.EMPTY;
-			}
+			setDrive(null);
 			if (gm != null && miningTarget != null) {
 				gm.stopDestroyBlock();
 			}
-			drivingInput = false;
 			state = State.IDLE;
 			currentTarget = null;
 			miningTarget = null;
 			pauseTicksRemaining = 0;
+			pathObstacle = null;
+			stuckTicks = 0;
+			lastDistToTarget = Double.POSITIVE_INFINITY;
 			return;
 		}
 
@@ -180,14 +218,14 @@ public final class AutoMiner {
 						RNG.nextInt(HUMANIZE_PAUSE_MAX_TICKS + 1));
 			}
 			state = currentTarget == null ? State.IDLE : State.ROTATE;
+			pathObstacle = null;
+			stuckTicks = 0;
+			lastDistToTarget = Double.POSITIVE_INFINITY;
 		}
 
 		if (currentTarget == null) {
 			// Nothing to do — restore neutral input.
-			if (drivingInput) {
-				player.input.keyPresses = Input.EMPTY;
-				drivingInput = false;
-			}
+			setDrive(null);
 			return;
 		}
 
@@ -203,10 +241,7 @@ public final class AutoMiner {
 								true);
 						noPickChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 					}
-					if (drivingInput) {
-						player.input.keyPresses = Input.EMPTY;
-						drivingInput = false;
-					}
+					setDrive(null);
 					if (miningTarget != null) {
 						gm.stopDestroyBlock();
 						miningTarget = null;
@@ -219,10 +254,7 @@ public final class AutoMiner {
 
 		if (pauseTicksRemaining > 0) {
 			pauseTicksRemaining--;
-			if (drivingInput) {
-				player.input.keyPresses = Input.EMPTY;
-				drivingInput = false;
-			}
+			setDrive(null);
 			return;
 		}
 
@@ -246,8 +278,73 @@ public final class AutoMiner {
 		boolean inReach = distSq <= reach * reach;
 
 		if (!inReach) {
-			// APPROACH — walk toward target. Allow walking even while still aiming, but
-			// only when the yaw error is within WALK_AIM_DEG (don't strafe sideways).
+			// === Path-blocked obstacle mining ===
+			// If we're stuck (no progress for a few ticks) AND the way forward is
+			// blocked, mine the obstacle directly in our path instead of trying to
+			// walk into it. This is the "dig to the ore" behavior the previous
+			// implementation lacked — before this, the autominer would walk into
+			// a wall, fail to jump it, and stand there forever.
+			double distNow = Math.sqrt(distSq);
+			if (distNow < lastDistToTarget - PROGRESS_EPS) {
+				stuckTicks = 0;
+			} else {
+				stuckTicks++;
+			}
+			lastDistToTarget = distNow;
+
+			// Refresh / clear pathObstacle each tick: if the obstacle no longer exists
+			// (we mined it, it got mined by someone else, the chunk changed), drop it.
+			if (pathObstacle != null) {
+				BlockState obs = level.getBlockState(pathObstacle);
+				if (obs.isAir() || obs.getCollisionShape(level, pathObstacle).isEmpty()) {
+					if (miningTarget != null && miningTarget.equals(pathObstacle)) {
+						gm.stopDestroyBlock();
+						miningTarget = null;
+					}
+					pathObstacle = null;
+					stuckTicks = 0;
+				}
+			}
+
+			if (pathObstacle == null && stuckTicks >= STUCK_TICKS_THRESHOLD) {
+				// Pick the closest path-blocking block between the player and the target.
+				BlockPos obstacle = findPathObstacle(level, player, currentTarget);
+				if (obstacle != null) {
+					pathObstacle = obstacle;
+					pathObstacleFace = pickFace(level, obstacle, eye);
+					// Stop any mining we had going on; we're switching targets.
+					if (miningTarget != null) {
+						gm.stopDestroyBlock();
+						miningTarget = null;
+					}
+				}
+			}
+
+			if (pathObstacle != null) {
+				// While digging an obstacle: stand still, aim at the obstacle, mine it.
+				Vec3 obstCenter = new Vec3(pathObstacle.getX() + 0.5,
+						pathObstacle.getY() + 0.5, pathObstacle.getZ() + 0.5);
+				float oYaw = yawTo(eye, obstCenter);
+				float oPitch = pitchTo(eye, obstCenter);
+				applyHumanRotation(player, oYaw, oPitch, cfg);
+				float oYawErr = wrapDeg(oYaw - player.getYRot());
+				float oPitchErr = oPitch - player.getXRot();
+				setDrive(Input.EMPTY);
+				double obstDistSq = eye.distanceToSqr(obstCenter);
+				if (Math.abs(oYawErr) <= AIM_OK_DEG && Math.abs(oPitchErr) <= AIM_OK_DEG
+						&& obstDistSq <= reach * reach) {
+					if (miningTarget == null || !miningTarget.equals(pathObstacle)) {
+						gm.startDestroyBlock(pathObstacle, pathObstacleFace);
+						miningTarget = pathObstacle;
+					} else {
+						gm.continueDestroyBlock(pathObstacle, pathObstacleFace);
+					}
+				}
+				state = State.MINE;
+				return;
+			}
+
+			// === Normal APPROACH (walk forward + jump on small obstacles) ===
 			boolean canWalk = Math.abs(yawErr) <= WALK_AIM_DEG;
 			boolean blocked = canWalk && isBlockedAhead(level, player);
 			// Sneak when target is below us *and* directly under us (mining straight down).
@@ -255,9 +352,6 @@ public final class AutoMiner {
 					&& Math.abs(currentTarget.getX() + 0.5 - player.getX()) < 0.8
 					&& Math.abs(currentTarget.getZ() + 0.5 - player.getZ()) < 0.8;
 
-			// Hazard check: forward step would land in lava or drop too far. Override
-			// the forward impulse with sneak so the player doesn't yeet themselves into
-			// the void. We don't try to clever-route around — just stop and warn.
 			boolean dangerousForward = cfg.autoMineAvoidHazards
 					&& canWalk && !sneakDown
 					&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
@@ -268,12 +362,9 @@ public final class AutoMiner {
 							true);
 					hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 				}
-				player.input.keyPresses = new Input(
+				setDrive(new Input(
 						false, false, false, false,
-						false,
-						/* shift */ true,
-						false);
-				drivingInput = true;
+						false, /* shift */ true, false));
 				if (miningTarget != null) {
 					gm.stopDestroyBlock();
 					miningTarget = null;
@@ -282,15 +373,14 @@ public final class AutoMiner {
 				return;
 			}
 
-			player.input.keyPresses = new Input(
+			setDrive(new Input(
 					/* forward */ canWalk && !sneakDown,
 					/* backward */ false,
 					/* left */ false,
 					/* right */ false,
 					/* jump */ blocked,
 					/* shift */ sneakDown,
-					/* sprint */ false);
-			drivingInput = true;
+					/* sprint */ false));
 
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
@@ -301,8 +391,12 @@ public final class AutoMiner {
 		}
 
 		// In reach: stand still and start/continue mining once aim is close enough.
-		player.input.keyPresses = Input.EMPTY;
-		drivingInput = true;
+		setDrive(Input.EMPTY);
+		// Reset stuck tracking once we're in reach — next time we walk we want a
+		// fresh baseline distance.
+		stuckTicks = 0;
+		lastDistToTarget = Double.POSITIVE_INFINITY;
+		pathObstacle = null;
 
 		if (Math.abs(yawErr) > AIM_OK_DEG || Math.abs(pitchErr) > AIM_OK_DEG) {
 			state = State.ROTATE;
@@ -402,15 +496,14 @@ public final class AutoMiner {
 
 		// Stand still, brief sneak so we don't sprint-knockback ourselves into lava
 		// or off a ledge while flailing. Approach with forward impulse if out of reach.
-		player.input.keyPresses = new Input(
+		setDrive(new Input(
 				/* forward */ !inMelee && Math.abs(yawErr) <= WALK_AIM_DEG,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
 				/* jump */ false,
 				/* shift */ false,
-				/* sprint */ false);
-		drivingInput = true;
+				/* sprint */ false));
 
 		state = State.COMBAT;
 
@@ -613,6 +706,50 @@ public final class AutoMiner {
 		if (v < lo) return lo;
 		if (v > hi) return hi;
 		return v;
+	}
+
+	/**
+	 * Walk a fixed-step ray from the player's eye toward the target's center and return
+	 * the first solid (collision-non-empty, non-fluid) block on that line. Used by
+	 * APPROACH when the player has been stuck for a few ticks — instead of trying
+	 * to walk through the wall, we mine the wall block in our path.
+	 *
+	 * <p>Returns {@code null} when nothing solid lies between the player and the
+	 * target (in which case the player is probably stuck on something unfixable
+	 * like a fence or partial-collision shape, and APPROACH will keep retrying).
+	 */
+	private static BlockPos findPathObstacle(ClientLevel level, LocalPlayer player, BlockPos target) {
+		Vec3 from = player.getEyePosition();
+		Vec3 to = new Vec3(target.getX() + 0.5, target.getY() + 0.5, target.getZ() + 0.5);
+		double dx = to.x - from.x;
+		double dy = to.y - from.y;
+		double dz = to.z - from.z;
+		double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		if (len < 0.1) return null;
+		// Step every 0.25 blocks — small enough to find the first obstacle even
+		// for thin slices like trapdoors, large enough to keep iteration count low.
+		int steps = Math.max(2, (int) Math.ceil(len / 0.25));
+		double sx = dx / steps, sy = dy / steps, sz = dz / steps;
+		BlockPos prev = null;
+		for (int i = 1; i <= steps; i++) {
+			double x = from.x + sx * i;
+			double y = from.y + sy * i;
+			double z = from.z + sz * i;
+			BlockPos p = BlockPos.containing(x, y, z);
+			if (p.equals(target)) return null; // Reached target without obstacle
+			if (p.equals(prev)) continue;
+			prev = p;
+			try {
+				BlockState s = level.getBlockState(p);
+				if (s.isAir()) continue;
+				if (!s.getFluidState().isEmpty()) continue; // water/lava are not "obstacles" — hazard check handles lava
+				if (s.getCollisionShape(level, p).isEmpty()) continue;
+				return p;
+			} catch (Throwable t) {
+				// Unloaded / racing chunk — skip this step.
+			}
+		}
+		return null;
 	}
 
 	/** True if the block directly in front of the player at feet level is solid (needs a jump). */
