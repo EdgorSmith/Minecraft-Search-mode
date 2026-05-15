@@ -18,10 +18,12 @@ import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -188,17 +190,10 @@ public final class SearchScanner {
 		double eyeX = job.eyeX, eyeY = job.eyeY, eyeZ = job.eyeZ;
 
 		List<ScanResult.BlockTarget> blockHits = new ArrayList<>();
-		// In single mode the hard cap is effectively meaningless because we always
-		// trim to 1; we still cap the search so a pathological selection (e.g.
-		// "minecraft:stone") doesn't fill memory.
-		int hardCap;
-		if (job.singleMode) {
-			hardCap = Math.min(4096, ABSOLUTE_HARD_CAP);
-		} else if (job.limit > 0) {
-			hardCap = Math.min(Math.max(64, job.limit * 4), ABSOLUTE_HARD_CAP);
-		} else {
-			hardCap = ABSOLUTE_HARD_CAP;
-		}
+
+		// limit <= 0 means "no limit" — fall back to ABSOLUTE_HARD_CAP so a pathological
+		// selection (e.g. "minecraft:stone") can't OOM the client.
+		int blockCap = job.limit > 0 ? job.limit : ABSOLUTE_HARD_CAP;
 
 		if (!job.selectedBlocks.isEmpty()) {
 			if (job.singleMode) {
@@ -212,42 +207,69 @@ public final class SearchScanner {
 						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
 				ScanResult.BlockTarget[] best = new ScanResult.BlockTarget[]{ null };
 				double[] bestDist = new double[]{ Double.POSITIVE_INFINITY };
-				int scanned = 0;
 				for (LevelChunk chunk : ordered) {
 					if (chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) > bestDist[0]) break;
 					scanChunkNearest(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, best, bestDist);
-					scanned++;
-					if (scanned > hardCap) break; // defensive — never expected to trigger
 				}
 				if (best[0] != null) blockHits.add(best[0]);
 			} else {
-				outer:
-				for (LevelChunk chunk : job.chunks) {
-					if (scanChunk(chunk, job.selectedBlocks, blockHits, hardCap)) {
-						break outer;
+				// Nearest-first scan: process chunks in order of closest XZ to the player
+				// and accumulate hits into a bounded max-heap on squared distance. Once
+				// the heap holds {@code blockCap} entries, any new candidate replaces the
+				// current farthest only if it's strictly closer. This means the lower the
+				// limit the closer-to-player the retained set is, exactly what the user
+				// expects: smaller limit → only closest, bigger limit → reaches further.
+				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
+				ordered.sort((a, b) -> Double.compare(
+						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
+						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
+
+				// Max-heap by distSq: peek() returns the FARTHEST kept hit.
+				PriorityQueue<BlockHeapEntry> heap = new PriorityQueue<>(
+						Comparator.comparingDouble((BlockHeapEntry e) -> e.distSq).reversed());
+
+				for (LevelChunk chunk : ordered) {
+					// Chunk-level prune: once the heap is full, any chunk whose nearest XZ
+					// corner is already farther than the heap's farthest hit can be
+					// skipped entirely — nothing in it could ever beat the worst element.
+					if (heap.size() >= blockCap
+							&& chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) >= heap.peek().distSq) {
+						break;
 					}
+					scanChunkBounded(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, heap, blockCap);
 				}
+
+				blockHits = new ArrayList<>(heap.size());
+				for (BlockHeapEntry e : heap) blockHits.add(e.target);
 			}
 		}
 
 		List<ScanResult.EntityTarget> entityHits = new ArrayList<>();
 		if (!job.selectedEntities.isEmpty()) {
+			int entityCap = job.limit > 0 ? job.limit : ABSOLUTE_HARD_CAP;
+			PriorityQueue<EntityHeapEntry> heap = new PriorityQueue<>(
+					Comparator.comparingDouble((EntityHeapEntry e) -> e.distSq).reversed());
 			for (Entity e : job.entities) {
 				if (e == null || !e.isAlive()) continue;
 				ResourceLocation typeId = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
 				if (typeId == null) continue;
 				String id = typeId.toString();
 				if (!job.selectedEntities.contains(id)) continue;
-				float[] col = colorForId(id);
-				entityHits.add(new ScanResult.EntityTarget(e, col[0], col[1], col[2]));
-				if (entityHits.size() >= hardCap) break;
+				double d = e.distanceToSqr(eyeX, eyeY, eyeZ);
+				if (heap.size() < entityCap) {
+					float[] col = colorForId(id);
+					heap.offer(new EntityHeapEntry(new ScanResult.EntityTarget(e, col[0], col[1], col[2]), d));
+				} else if (d < heap.peek().distSq) {
+					float[] col = colorForId(id);
+					heap.poll();
+					heap.offer(new EntityHeapEntry(new ScanResult.EntityTarget(e, col[0], col[1], col[2]), d));
+				}
 			}
+			for (EntityHeapEntry e : heap) entityHits.add(e.target);
 		}
 
-		// Sort by distance. In single mode blockHits has at most 1 item, so the sort
-		// is a no-op. We avoid recomputing distSq inside the comparator by
-		// pre-storing squared distance in a parallel array... but the lists are small
-		// enough that the simple O(N log N) comparator is fine in practice.
+		// Sort each list nearest-first so consumers (AutoMiner, GUI) can take the first
+		// element as "the nearest target".
 		blockHits.sort((a, b) -> Double.compare(
 				distSq(a.pos(), eyeX, eyeY, eyeZ),
 				distSq(b.pos(), eyeX, eyeY, eyeZ)));
@@ -255,42 +277,62 @@ public final class SearchScanner {
 				a.entity().distanceToSqr(eyeX, eyeY, eyeZ),
 				b.entity().distanceToSqr(eyeX, eyeY, eyeZ)));
 
-		// In single mode, the block list is already trimmed to 1.
+		// Combined-distance trim across both lists. Previously this was a proportional
+		// per-kind split, which dropped close-by entities whenever there were a few
+		// thousand selected blocks around. "Nearest of either kind" matches what the
+		// user actually wants out of the limit slider.
 		if (!job.singleMode && job.limit > 0) {
 			int totalLimit = job.limit;
-			int totalFound = blockHits.size() + entityHits.size();
-			if (totalFound > totalLimit) {
-				int blocksAllowed;
-				int entitiesAllowed;
-				if (blockHits.isEmpty()) {
-					blocksAllowed = 0;
-					entitiesAllowed = totalLimit;
-				} else if (entityHits.isEmpty()) {
-					blocksAllowed = totalLimit;
-					entitiesAllowed = 0;
-				} else {
-					blocksAllowed = Math.max(1, (int) Math.round(totalLimit * (blockHits.size() / (double) totalFound)));
-					entitiesAllowed = Math.max(1, totalLimit - blocksAllowed);
-					if (blocksAllowed > blockHits.size()) {
-						entitiesAllowed += (blocksAllowed - blockHits.size());
-						blocksAllowed = blockHits.size();
-					}
-					if (entitiesAllowed > entityHits.size()) {
-						blocksAllowed = Math.min(blockHits.size(), blocksAllowed + (entitiesAllowed - entityHits.size()));
-						entitiesAllowed = entityHits.size();
-					}
+			int total = blockHits.size() + entityHits.size();
+			if (total > totalLimit) {
+				List<Double> dists = new ArrayList<>(total);
+				for (ScanResult.BlockTarget b : blockHits) dists.add(distSq(b.pos(), eyeX, eyeY, eyeZ));
+				for (ScanResult.EntityTarget e : entityHits) dists.add(e.entity().distanceToSqr(eyeX, eyeY, eyeZ));
+				dists.sort(Double::compare);
+				// (totalLimit - 1)-th element is the cutoff; everything <= it survives.
+				double cutoff = dists.get(totalLimit - 1);
+				List<ScanResult.BlockTarget> bKept = new ArrayList<>(Math.min(totalLimit, blockHits.size()));
+				for (ScanResult.BlockTarget b : blockHits) {
+					if (distSq(b.pos(), eyeX, eyeY, eyeZ) <= cutoff) bKept.add(b);
 				}
-				if (blockHits.size() > blocksAllowed) blockHits = new ArrayList<>(blockHits.subList(0, blocksAllowed));
-				if (entityHits.size() > entitiesAllowed) entityHits = new ArrayList<>(entityHits.subList(0, entitiesAllowed));
+				List<ScanResult.EntityTarget> eKept = new ArrayList<>(Math.min(totalLimit, entityHits.size()));
+				for (ScanResult.EntityTarget e : entityHits) {
+					if (e.entity().distanceToSqr(eyeX, eyeY, eyeZ) <= cutoff) eKept.add(e);
+				}
+				// Tie at the cutoff distance can push us slightly over totalLimit; trim
+				// blocks first (they're far cheaper to render).
+				while (bKept.size() + eKept.size() > totalLimit && !bKept.isEmpty()) {
+					bKept.remove(bKept.size() - 1);
+				}
+				while (bKept.size() + eKept.size() > totalLimit && !eKept.isEmpty()) {
+					eKept.remove(eKept.size() - 1);
+				}
+				blockHits = bKept;
+				entityHits = eKept;
 			}
 		}
 
 		return new ScanResult(blockHits, entityHits);
 	}
 
-	/** Multi-target chunk scan. @return true to abort outer iteration when hard cap reached. */
-	private static boolean scanChunk(LevelChunk chunk, Map<Block, float[]> selected,
-									  List<ScanResult.BlockTarget> out, int hardCap) {
+	/** Pair of {@code BlockTarget} + squared distance from the eye, used by the bounded
+	 *  nearest-hit heap in {@code runScan}. */
+	private record BlockHeapEntry(ScanResult.BlockTarget target, double distSq) {}
+
+	/** Pair of {@code EntityTarget} + squared distance from the eye, used by the bounded
+	 *  nearest-entity heap in {@code runScan}. */
+	private record EntityHeapEntry(ScanResult.EntityTarget target, double distSq) {}
+
+	/**
+	 * Scan one chunk for any selected block, but instead of dumping every hit into a
+	 * list, push hits into a bounded max-heap keyed by squared distance from the eye.
+	 * Once the heap holds {@code cap} entries, new candidates replace the farthest
+	 * only if they're strictly closer. This is what makes the limit slider behave like
+	 * "keep only the N nearest blocks" regardless of chunk iteration order.
+	 */
+	private static void scanChunkBounded(LevelChunk chunk, Map<Block, float[]> selected,
+										 double eyeX, double eyeY, double eyeZ,
+										 PriorityQueue<BlockHeapEntry> heap, int cap) {
 		ChunkPos cp = chunk.getPos();
 		int baseX = cp.getMinBlockX();
 		int baseZ = cp.getMinBlockZ();
@@ -299,12 +341,8 @@ public final class SearchScanner {
 		for (int sIdx = 0; sIdx < sections.length; sIdx++) {
 			LevelChunkSection section = sections[sIdx];
 			if (section == null || section.hasOnlyAir()) continue;
-			// Fast-path: skip whole section if its palette contains none of our blocks.
 			if (!sectionMaybeHasAny(section, selected)) continue;
 			int baseY = (minSectionY + sIdx) * 16;
-			// section.getBlockState reads the palette which the main thread may resize
-			// concurrently. If that happens drop the whole section rather than risk
-			// emitting a target with the wrong block id / wrong coordinates.
 			try {
 				for (int y = 0; y < 16; y++) {
 					for (int z = 0; z < 16; z++) {
@@ -313,18 +351,34 @@ public final class SearchScanner {
 							Block b = state.getBlock();
 							float[] col = selected.get(b);
 							if (col == null) continue;
-							BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
-							out.add(new ScanResult.BlockTarget(pos, b, makeBox(pos),
-									col[0], col[1], col[2]));
-							if (out.size() >= hardCap) return true;
+							int wx = baseX + x;
+							int wy = baseY + y;
+							int wz = baseZ + z;
+							double dx = wx + 0.5 - eyeX;
+							double dy = wy + 0.5 - eyeY;
+							double dz = wz + 0.5 - eyeZ;
+							double d2 = dx * dx + dy * dy + dz * dz;
+							if (heap.size() < cap) {
+								BlockPos pos = new BlockPos(wx, wy, wz);
+								heap.offer(new BlockHeapEntry(
+										new ScanResult.BlockTarget(pos, b, makeBox(pos),
+												col[0], col[1], col[2]),
+										d2));
+							} else if (d2 < heap.peek().distSq) {
+								BlockPos pos = new BlockPos(wx, wy, wz);
+								heap.poll();
+								heap.offer(new BlockHeapEntry(
+										new ScanResult.BlockTarget(pos, b, makeBox(pos),
+												col[0], col[1], col[2]),
+										d2));
+							}
 						}
 					}
 				}
 			} catch (Throwable t) {
-				// Concurrent mutation — skip this section.
+				// Concurrent palette mutation — skip this section.
 			}
 		}
-		return false;
 	}
 
 	/**
