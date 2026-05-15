@@ -111,9 +111,28 @@ public final class AutoMiner {
 	private static int hazardChatCooldown = 0;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
-	/** Set to true while the autominer is actively writing the player's input record.
-	 *  Used by other tick handlers (if any) to avoid stomping our input. */
-	private static volatile boolean drivingInput = false;
+	/**
+	 * Synthetic input the AutoMiner wants applied next time {@code KeyboardInput.tick()}
+	 * runs. Written here at END_CLIENT_TICK, consumed by
+	 * {@code ru.searchmod.client.mixin.KeyboardInputMixin} at TAIL of
+	 * {@code KeyboardInput#tick}. {@code null} means "don't override, let the user drive".
+	 * Volatile because the mixin runs on the client thread but is logically a
+	 * separate handoff point from this tick callback.
+	 */
+	private static volatile Input pendingInput = null;
+
+	/**
+	 * Returns the synthetic input the mixin should swap into
+	 * {@code KeyboardInput#keyPresses} this tick, or {@code null} when the AutoMiner
+	 * has nothing to say (module off, paused, or genuinely idle).
+	 *
+	 * <p>Public on purpose — consumed by
+	 * {@code ru.searchmod.client.mixin.KeyboardInputMixin}, which is in a separate
+	 * package.
+	 */
+	public static Input getInputOverride() {
+		return pendingInput;
+	}
 
 	private AutoMiner() {}
 
@@ -182,10 +201,7 @@ public final class AutoMiner {
 
 		if (pauseTicksRemaining > 0) {
 			pauseTicksRemaining--;
-			if (drivingInput) {
-				player.input.keyPresses = Input.EMPTY;
-				drivingInput = false;
-			}
+			pendingInput = Input.EMPTY;
 			return;
 		}
 
@@ -344,12 +360,11 @@ public final class AutoMiner {
 						true);
 				hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 			}
-			player.input.keyPresses = new Input(
+			pendingInput = new Input(
 					false, false, false, false,
 					false,
 					/* shift */ true,
 					false);
-			drivingInput = true;
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
 				miningTarget = null;
@@ -358,20 +373,30 @@ public final class AutoMiner {
 			return;
 		}
 
-		player.input.keyPresses = new Input(
+		// Sprint when canWalk & target is far horizontally (>= 4 blocks) to reach the
+		// ore quicker; otherwise plain walk so we don't overshoot into a wall we just
+		// punched through.
+		boolean sprint = canWalk && shouldSprint(player, target);
+		pendingInput = new Input(
 				/* forward */ canWalk,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
 				/* jump */ blocked,
 				/* shift */ false,
-				/* sprint */ false);
-		drivingInput = true;
+				/* sprint */ sprint);
 
 		if (miningTarget != null) {
 			gm.stopDestroyBlock();
 			miningTarget = null;
 		}
+	}
+
+	/** Worth sprinting if the (horizontal) distance to the target is at least 4 blocks. */
+	private static boolean shouldSprint(LocalPlayer player, BlockPos target) {
+		double dx = target.getX() + 0.5 - player.getX();
+		double dz = target.getZ() + 0.5 - player.getZ();
+		return (dx * dx + dz * dz) >= 16.0;
 	}
 
 	/** Aim at the given block and call continueDestroyBlock until it breaks. */
@@ -405,9 +430,8 @@ public final class AutoMiner {
 							true);
 					hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 				}
-				player.input.keyPresses = new Input(false, false, false, false,
+				pendingInput = new Input(false, false, false, false,
 						false, /* shift */ true, false);
-				drivingInput = true;
 				if (miningTarget != null) {
 					gm.stopDestroyBlock();
 					miningTarget = null;
@@ -415,9 +439,9 @@ public final class AutoMiner {
 				state = State.HAZARD;
 				return;
 			}
-			player.input.keyPresses = new Input(canWalk, false, false, false,
-					blocked, false, false);
-			drivingInput = true;
+			boolean sprint = canWalk && shouldSprint(player, pos);
+			pendingInput = new Input(canWalk, false, false, false,
+					blocked, false, sprint);
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
 				miningTarget = null;
@@ -427,8 +451,7 @@ public final class AutoMiner {
 		}
 
 		// In reach — stand still and rotate/mine.
-		player.input.keyPresses = Input.EMPTY;
-		drivingInput = true;
+		pendingInput = Input.EMPTY;
 
 		if (Math.abs(yawErr) > AIM_OK_DEG || Math.abs(pitchErr) > AIM_OK_DEG) {
 			// Still rotating to face the block — don't start swinging yet.
@@ -462,13 +485,11 @@ public final class AutoMiner {
 
 	/** Restore neutral input + drop any in-progress break. Called on shutdown / idle. */
 	private static void releaseControl(LocalPlayer player, MultiPlayerGameMode gm) {
-		if (drivingInput && player != null && player.input != null) {
-			player.input.keyPresses = Input.EMPTY;
-		}
+		// Null override = mixin no-ops, so vanilla keyPresses (= real WASD) wins.
+		pendingInput = null;
 		if (gm != null && miningTarget != null) {
 			gm.stopDestroyBlock();
 		}
-		drivingInput = false;
 		miningTarget = null;
 	}
 
@@ -540,7 +561,7 @@ public final class AutoMiner {
 		boolean inMelee = dSq <= MELEE_REACH * MELEE_REACH;
 
 		// Stand still, no sneak. Approach with forward impulse if out of reach.
-		player.input.keyPresses = new Input(
+		pendingInput = new Input(
 				/* forward */ !inMelee && Math.abs(yawErr) <= WALK_AIM_DEG,
 				/* backward */ false,
 				/* left */ false,
@@ -548,7 +569,6 @@ public final class AutoMiner {
 				/* jump */ false,
 				/* shift */ false,
 				/* sprint */ false);
-		drivingInput = true;
 
 		state = State.COMBAT;
 
