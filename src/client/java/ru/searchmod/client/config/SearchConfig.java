@@ -78,6 +78,15 @@ public class SearchConfig {
 	public boolean autoMineAvoidHazards = true;
 	/** Max number of empty blocks below the next walk step before we consider it an unsafe fall. */
 	public int autoMineSafeFallBlocks = 3;
+	/**
+	 * If true, the autominer also breaks intervening blocks (stone/dirt) so it can dig a
+	 * tunnel toward an ore target instead of just standing in place when blocked. Also
+	 * enables a 1:1 staircase pattern when the target is significantly below the player.
+	 * Recommended ON for AFK ore farming.
+	 */
+	public boolean autoMineTunnel = true;
+	/** Max vertical depth (blocks below feet) the staircase descent is willing to dig. Safety guard. */
+	public int autoMineMaxDescent = 64;
 
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();

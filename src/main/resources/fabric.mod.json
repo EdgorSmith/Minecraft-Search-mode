@@ -1,34 +1,37 @@
 {
-	"schemaVersion": 1,
-	"id": "searchmod",
-	"version": "${version}",
-	"name": "Search Mod",
-	"description": "Highlights selected blocks and entities in loaded chunks. Tracers, limits and draggable settings GUI.",
-	"authors": [
-		"rbxfunchik5"
-	],
-	"contact": {},
-	"license": "MIT",
-	"icon": "assets/searchmod/icon.png",
-	"environment": "client",
-	"entrypoints": {
-		"main": [
-			"ru.searchmod.SearchMod"
-		],
-		"client": [
-			"ru.searchmod.client.SearchModClient"
-		]
-	},
-	"mixins": [
-		{
-			"config": "searchmod.mixins.json",
-			"environment": "client"
-		}
-	],
-	"depends": {
-		"fabricloader": ">=0.16.0",
-		"minecraft": "~1.21.10",
-		"java": ">=21",
-		"fabric-api": "*"
-	}
+  "schemaVersion": 1,
+  "id": "searchmod",
+  "version": "${version}",
+  "name": "Search Mod",
+  "description": "Highlights selected blocks and entities. Tracers, draggable settings GUI and AFK auto-miner.",
+  "authors": [
+    "rbxfunchik"
+  ],
+  "contact": {
+    "sources": "https://github.com/EdgorSmith/Minecraft-Search-mode",
+    "issues": "https://github.com/EdgorSmith/Minecraft-Search-mode/issues"
+  },
+  "license": "MIT",
+  "icon": "assets/searchmod/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "main": [
+      "ru.searchmod.SearchMod"
+    ],
+    "client": [
+      "ru.searchmod.client.SearchModClient"
+    ]
+  },
+  "mixins": [
+    {
+      "config": "searchmod.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.10",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
 }
