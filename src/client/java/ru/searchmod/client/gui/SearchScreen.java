@@ -24,18 +24,18 @@ import java.util.Set;
 /**
  * Draggable settings GUI for SearchMod.
  *
- * <p>Tabs: {@code BLOCKS}, {@code ENTITIES}, {@code 1 BLOCK}, {@code SELECTED},
- * {@code SETTINGS}.
+ * <p>Tabs: {@code BLOCKS}, {@code ENTITIES}, {@code 1 BLOCK}, {@code SETTINGS}.
  *
- * <p>The {@code BLOCKS} and {@code ENTITIES} tabs are multi-select lists with
- * a search box and a per-row checkbox; {@code 1 BLOCK} is single-select (radio).
- * {@code SELECTED} consolidates everything currently picked across blocks and
- * entities so the user can remove items individually or clear them all in one click.
+ * <p>The {@code BLOCKS} and {@code ENTITIES} tabs are multi-select lists with a
+ * search box, a per-row checkbox, and a {@code SELECTED ONLY ↔ ALL} toggle in
+ * the top-right corner. While selected-only is on, the list shrinks to just
+ * the currently-picked items (with a red {@code Clear all} button at the top);
+ * pressing the toggle again returns to the full registry list. {@code 1 BLOCK}
+ * is single-select (radio).
  *
- * <p>Lists have a thick, draggable scrollbar on the right edge (8 px wide). Settings
- * has interactive sliders for both the result {@link SearchConfig#limit} and the
- * {@link SearchConfig#scanRadius} (chunks) — earlier versions had a click-to-cycle
- * radius row which was very easy to miss.
+ * <p>Lists have a thick, draggable scrollbar on the right edge (8 px wide).
+ * Settings has interactive sliders for both the result {@link SearchConfig#limit}
+ * and the {@link SearchConfig#scanRadius} (chunks).
  */
 public class SearchScreen extends Screen {
 	private static final int W = 260;
@@ -58,10 +58,9 @@ public class SearchScreen extends Screen {
 
 	private enum Tab {
 		BLOCKS("BLOCKS"),
-		ENTITIES("ENTS"),
-		SINGLE("1 BLK"),
-		SELECTED("SEL"),
-		SETTINGS("CFG");
+		ENTITIES("ENTITIES"),
+		SINGLE("1 BLOCK"),
+		SETTINGS("SETTINGS");
 
 		final String label;
 		Tab(String label) { this.label = label; }
@@ -84,6 +83,11 @@ public class SearchScreen extends Screen {
 	private int panelX;
 	private int panelY;
 	private Tab tab = Tab.BLOCKS;
+	/** While {@code true}, the BLOCKS/ENTITIES list is filtered to only show
+	 *  rows currently in the user's selection set, and rows render with a red
+	 *  remove button instead of a checkbox. Toggled via a button in the top-right
+	 *  corner of those tabs. Reset to false when switching tabs. */
+	private boolean selectedOnlyMode = false;
 
 	private boolean dragging = false;
 	private int dragOffX;
@@ -167,36 +171,32 @@ public class SearchScreen extends Screen {
 		return switch (tab) {
 			case BLOCKS, SINGLE -> allBlocks;
 			case ENTITIES -> allEntities;
-			case SELECTED, SETTINGS -> allBlocks; // unused; these tabs don't render the filter list
+			case SETTINGS -> allBlocks; // unused; SETTINGS doesn't render the list
 		};
 	}
 
-	/** Returns the multi-select set for the current list tab, or {@code null} for SINGLE/SELECTED/SETTINGS. */
+	/** Returns the multi-select set for the current list tab, or {@code null} for SINGLE/SETTINGS. */
 	private Set<String> activeSelection() {
 		return switch (tab) {
 			case BLOCKS -> ConfigManager.get().selectedBlocks;
 			case ENTITIES -> ConfigManager.get().selectedEntities;
-			case SINGLE, SELECTED, SETTINGS -> null;
+			case SINGLE, SETTINGS -> null;
 		};
+	}
+
+	/** True iff the current tab supports the "selected only" filter toggle. */
+	private boolean tabSupportsSelectedOnly() {
+		return tab == Tab.BLOCKS || tab == Tab.ENTITIES;
 	}
 
 	private void refreshFilter() {
 		String q = searchBox == null ? "" : searchBox.getValue().toLowerCase(Locale.ROOT);
 		filtered.clear();
-		if (tab == Tab.SELECTED) {
-			SearchConfig cfg = ConfigManager.get();
-			// Build a synthesized list of [blocks then entities] from the user's selection.
-			// We rebuild from allBlocks/allEntities so the displayName is filled in.
-			for (Item it : allBlocks) {
-				if (cfg.selectedBlocks.contains(it.id()) && matches(q, it)) filtered.add(it);
-			}
-			for (Item it : allEntities) {
-				if (cfg.selectedEntities.contains(it.id()) && matches(q, it)) filtered.add(it);
-			}
-		} else {
-			for (Item it : activeSource()) {
-				if (matches(q, it)) filtered.add(it);
-			}
+		Set<String> sel = activeSelection();
+		boolean filterToSelected = selectedOnlyMode && sel != null;
+		for (Item it : activeSource()) {
+			if (filterToSelected && !sel.contains(it.id())) continue;
+			if (matches(q, it)) filtered.add(it);
 		}
 		listScroll = 0;
 	}
@@ -208,8 +208,7 @@ public class SearchScreen extends Screen {
 	}
 
 	private void updateWidgetVisibility() {
-		boolean listTab = tab == Tab.BLOCKS || tab == Tab.ENTITIES
-				|| tab == Tab.SINGLE || tab == Tab.SELECTED;
+		boolean listTab = tab == Tab.BLOCKS || tab == Tab.ENTITIES || tab == Tab.SINGLE;
 		searchBox.visible = listTab;
 		searchBox.active = listTab;
 		limitSlider.visible = tab == Tab.SETTINGS;
@@ -287,7 +286,7 @@ public class SearchScreen extends Screen {
 		drawToggleRow(g, cx, cy + row * 1, mx, my, "Tracers (lines)", cfg.tracers);
 		drawToggleRow(g, cx, cy + row * 2, mx, my, "Outline boxes",  cfg.boxes);
 		drawToggleRow(g, cx, cy + row * 3, mx, my, "X-Ray ESP (thru walls)", cfg.xray);
-		drawToggleRow(g, cx, cy + row * 4, mx, my, "X-Ray HIDE non-selected", cfg.xrayHideOthers);
+		drawToggleRow(g, cx, cy + row * 4, mx, my, "Xray TexturePack", cfg.xrayHideOthers);
 		drawToggleRow(g, cx, cy + row * 5, mx, my, "Single block mode", cfg.singleMode);
 		drawToggleRow(g, cx, cy + row * 6, mx, my, "Auto Miner (B)", cfg.autoMine);
 
@@ -331,24 +330,48 @@ public class SearchScreen extends Screen {
 		int x1 = panelX + W - 4;
 		int y1 = panelY + H - 4;
 
-		// SELECTED tab: reserve top strip for "Clear all" button.
+		Set<String> sel = activeSelection();
+		SearchConfig cfg = ConfigManager.get();
+
+		// SELECTED-ONLY toggle button in the top-right corner of the search row (above the list).
+		// Drawn inside renderList because it should only appear on tabs that have a list of selectable items.
+		if (tabSupportsSelectedOnly()) {
+			int btnW = 70;
+			int btnX = x1 - btnW;
+			int btnY = panelY + TITLE_H + TAB_H + 4;
+			boolean hover = inside(mx, my, btnX, btnY, btnW, 14);
+			int bg = selectedOnlyMode ? 0xFF3060A0 : (hover ? 0xFF383848 : 0xFF202028);
+			g.fill(btnX, btnY, btnX + btnW, btnY + 14, bg);
+			int selCount = sel == null ? 0 : sel.size();
+			String t = selectedOnlyMode ? ("← ALL") : ("SELECTED (" + selCount + ")");
+			int tw = this.font.width(t);
+			g.drawString(this.font, t, btnX + (btnW - tw) / 2, btnY + 3, TEXT_PRIMARY, false);
+			// Shrink the search box visually so the button doesn't overlap.
+			if (searchBox.getWidth() != W - 12 - btnW - 4) {
+				searchBox.setWidth(W - 12 - btnW - 4);
+			}
+		} else if (searchBox.getWidth() != W - 12) {
+			searchBox.setWidth(W - 12);
+		}
+
+		// In selected-only mode, reserve a top strip for the "Clear all" button.
 		int clearBtnY = 0;
-		if (tab == Tab.SELECTED) {
+		boolean clearBtnShown = selectedOnlyMode && tabSupportsSelectedOnly();
+		if (clearBtnShown) {
 			clearBtnY = y0;
 			y0 += 18;
 			boolean hover = inside(mx, my, x0, clearBtnY, x1 - x0, 14);
-			SearchConfig cfg = ConfigManager.get();
-			boolean any = !cfg.selectedBlocks.isEmpty() || !cfg.selectedEntities.isEmpty();
+			int count = sel == null ? 0 : sel.size();
+			boolean any = count > 0;
 			int bg = !any ? 0xFF303038 : (hover ? 0xFFC04040 : 0xFF802020);
 			g.fill(x0, clearBtnY, x1, clearBtnY + 14, bg);
-			String t = "Clear all selected (" + (cfg.selectedBlocks.size() + cfg.selectedEntities.size()) + ")";
+			String t = "Clear all (" + count + ")";
 			int tw = this.font.width(t);
 			g.drawString(this.font, t, x0 + (x1 - x0 - tw) / 2, clearBtnY + 3, TEXT_PRIMARY, false);
 		}
 
 		g.fill(x0, y0, x1, y1, 0xFF14141A);
-		Set<String> sel = activeSelection();
-		String single = (tab == Tab.SINGLE) ? ConfigManager.get().singleBlock : null;
+		String single = (tab == Tab.SINGLE) ? cfg.singleBlock : null;
 
 		// Reserve room for the scrollbar on the right edge.
 		int listX1 = x1 - SCROLLBAR_W - 2;
@@ -365,9 +388,7 @@ public class SearchScreen extends Screen {
 			boolean hover = inside(mx, my, x0, ry, listX1 - x0, ROW_H);
 			if (hover) g.fill(x0, ry, listX1, ry + ROW_H, 0xFF242430);
 			boolean on;
-			if (tab == Tab.SELECTED) {
-				on = true; // always shown as checked; click removes
-			} else if (sel != null) {
+			if (sel != null) {
 				on = sel.contains(item.id());
 			} else {
 				on = item.id().equals(single);
@@ -375,8 +396,8 @@ public class SearchScreen extends Screen {
 			if (tab == Tab.SINGLE) {
 				g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
 				g.fill(x0 + 6, ry + 4, x0 + 12, ry + 10, on ? 0xFF66FF66 : 0xFF1A1A22);
-			} else if (tab == Tab.SELECTED) {
-				// Red X button — click to remove.
+			} else if (selectedOnlyMode) {
+				// Selected-only mode: rows render as red X buttons — click anywhere on the row to remove.
 				int bx = x0 + 4;
 				int by = ry + 2;
 				g.fill(bx, by, bx + 10, by + 10, hover ? 0xFFCC4040 : 0xFF802020);
@@ -412,17 +433,14 @@ public class SearchScreen extends Screen {
 		// Footer
 		int sy = y1 - 10;
 		String info;
-		SearchConfig cfg = ConfigManager.get();
 		if (tab == Tab.SINGLE) {
 			info = (cfg.singleMode ? "mode ON " : "mode OFF ")
 					+ "|  picked: " + shortBlockId(cfg.singleBlock)
 					+ "  |  showing " + total;
-		} else if (tab == Tab.SELECTED) {
-			info = "blocks: " + cfg.selectedBlocks.size()
-					+ "  ents: " + cfg.selectedEntities.size()
-					+ "  |  showing " + total;
 		} else {
-			info = "selected " + (sel == null ? 0 : sel.size()) + "  |  showing " + total
+			info = (selectedOnlyMode ? "selected-only  |  " : "")
+					+ "selected " + (sel == null ? 0 : sel.size())
+					+ "  |  showing " + total
 					+ (tab == Tab.BLOCKS ? " blocks" : " entities");
 		}
 		g.drawString(this.font, info, panelX + 6, sy, TEXT_SECONDARY, false);
@@ -454,40 +472,56 @@ public class SearchScreen extends Screen {
 			int idx = (int) ((mx - panelX) / tabW);
 			if (idx < 0) idx = 0;
 			if (idx >= tabCount) idx = tabCount - 1;
-			tab = tabs[idx];
-			refreshFilter();
-			updateWidgetVisibility();
+			Tab newTab = tabs[idx];
+			if (newTab != tab) {
+				selectedOnlyMode = false; // Reset filter when switching tabs.
+				tab = newTab;
+				refreshFilter();
+				updateWidgetVisibility();
+			}
 			return true;
+		}
+
+		// "SELECTED only / ← ALL" filter toggle (top-right corner of the search row).
+		if (tabSupportsSelectedOnly()) {
+			int btnW = 70;
+			int btnX = panelX + W - 4 - btnW;
+			int btnY = panelY + TITLE_H + TAB_H + 4;
+			if (inside((int) mx, (int) my, btnX, btnY, btnW, 14)) {
+				selectedOnlyMode = !selectedOnlyMode;
+				refreshFilter();
+				return true;
+			}
 		}
 
 		if (tab == Tab.SETTINGS) {
 			return handleSettingsClick(mx, my) || super.mouseClicked(ev, dblClick);
 		}
 
-		// List-mode clicks (BLOCKS / ENTITIES / SINGLE / SELECTED).
+		// List-mode clicks (BLOCKS / ENTITIES / SINGLE).
 		int x0 = panelX + 4;
 		int y0 = panelY + TITLE_H + TAB_H + 22;
 		int x1 = panelX + W - 4;
 		int y1 = panelY + H - 4;
 
-		// SELECTED "Clear all" button.
-		if (tab == Tab.SELECTED && inside((int) mx, (int) my, x0, y0, x1 - x0, 14)) {
-			SearchConfig cfg = ConfigManager.get();
-			if (!cfg.selectedBlocks.isEmpty() || !cfg.selectedEntities.isEmpty()) {
-				cfg.selectedBlocks.clear();
-				cfg.selectedEntities.clear();
+		boolean clearBtnShown = selectedOnlyMode && tabSupportsSelectedOnly();
+		// "Clear all" button (only in selected-only mode).
+		if (clearBtnShown && inside((int) mx, (int) my, x0, y0, x1 - x0, 14)) {
+			Set<String> sel = activeSelection();
+			if (sel != null && !sel.isEmpty()) {
+				sel.clear();
 				ConfigManager.save();
 				refreshFilter();
 			}
 			return true;
 		}
-		int listY0 = (tab == Tab.SELECTED) ? y0 + 18 : y0;
+		int listY0 = clearBtnShown ? y0 + 18 : y0;
 		int listX1 = x1 - SCROLLBAR_W - 2;
 
 		// Scrollbar drag: grab the thumb (or jump-click outside thumb).
 		int sbX = x1 - SCROLLBAR_W;
 		int sbH = (y1 - listY0);
-		int rowsVisible = (y1 - listY0) / ROW_H;
+		int rowsVisible = Math.max(0, (y1 - listY0) / ROW_H);
 		int total = filtered.size();
 		int maxScroll = Math.max(0, total - rowsVisible);
 		if (mx >= sbX && mx < sbX + SCROLLBAR_W && my >= listY0 && my < y1) {
@@ -523,18 +557,20 @@ public class SearchScreen extends Screen {
 				if (tab == Tab.SINGLE) {
 					cfg.singleBlock = item.id();
 					ConfigManager.save();
-				} else if (tab == Tab.SELECTED) {
-					// Click anywhere on the row removes it (the red X is just a hint).
-					cfg.selectedBlocks.remove(item.id());
-					cfg.selectedEntities.remove(item.id());
-					ConfigManager.save();
-					refreshFilter();
 				} else {
 					Set<String> sel = activeSelection();
 					if (sel != null) {
-						if (sel.contains(item.id())) sel.remove(item.id());
-						else sel.add(item.id());
-						ConfigManager.save();
+						if (selectedOnlyMode) {
+							// Selected-only: click always removes the item.
+							sel.remove(item.id());
+							ConfigManager.save();
+							refreshFilter();
+						} else {
+							// Normal mode: toggle membership.
+							if (sel.contains(item.id())) sel.remove(item.id());
+							else sel.add(item.id());
+							ConfigManager.save();
+						}
 					}
 				}
 				return true;
@@ -629,9 +665,9 @@ public class SearchScreen extends Screen {
 		}
 		if (scrollbarDragging) {
 			// Map current pointer-y to a new listScroll.
-			int x0 = panelX + 4;
+			boolean clearBtnShown = selectedOnlyMode && tabSupportsSelectedOnly();
 			int y0Base = panelY + TITLE_H + TAB_H + 22;
-			int y0 = (tab == Tab.SELECTED) ? y0Base + 18 : y0Base;
+			int y0 = clearBtnShown ? y0Base + 18 : y0Base;
 			int y1 = panelY + H - 4;
 			int sbH = y1 - y0;
 			int rowsVisible = sbH / ROW_H;
@@ -654,8 +690,9 @@ public class SearchScreen extends Screen {
 	public boolean mouseScrolled(double mx, double my, double sx, double sy) {
 		if (tab != Tab.SETTINGS) {
 			int x0 = panelX + 4;
+			boolean clearBtnShown = selectedOnlyMode && tabSupportsSelectedOnly();
 			int y0Base = panelY + TITLE_H + TAB_H + 22;
-			int y0 = (tab == Tab.SELECTED) ? y0Base + 18 : y0Base;
+			int y0 = clearBtnShown ? y0Base + 18 : y0Base;
 			int x1 = panelX + W - 4;
 			int y1 = panelY + H - 4;
 			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {

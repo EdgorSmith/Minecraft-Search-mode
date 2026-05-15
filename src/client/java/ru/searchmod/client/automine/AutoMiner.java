@@ -110,15 +110,29 @@ public final class AutoMiner {
 	 *  target. Mining continues until the obstacle is gone, then we re-evaluate. */
 	private static BlockPos pathObstacle = null;
 	private static Direction pathObstacleFace = Direction.UP;
+	/** Player position the last time we ran a path raycast. We only re-raycast
+	 *  when the player has moved more than {@link #RAYCAST_MOVE_EPS} blocks or
+	 *  enough ticks have passed — see {@code shouldRaycast()}. This keeps the
+	 *  walking/digging behavior responsive without doing a fresh raycast every tick. */
+	private static double lastRayPlayerX = Double.NaN;
+	private static double lastRayPlayerY = Double.NaN;
+	private static double lastRayPlayerZ = Double.NaN;
+	private static BlockPos lastRayTarget = null;
+	private static int ticksSinceRaycast = 0;
 	/** Published intent for {@link ru.searchmod.client.mixin.KeyboardInputMixin}.
 	 *  Set every tick when AutoMiner wants to drive movement; cleared (null) when
 	 *  AutoMiner is idle or paused so vanilla key handling fully owns the input. */
 	private static volatile net.minecraft.world.entity.player.Input driveInput = null;
 
-	/** APPROACH/no-progress threshold before we treat the path as blocked. */
-	private static final int STUCK_TICKS_THRESHOLD = 12;
+	/** APPROACH/no-progress threshold before we treat the path as blocked. Smaller
+	 *  values dig more eagerly through caves; larger values prefer walking around. */
+	private static final int STUCK_TICKS_THRESHOLD = 4;
 	/** Minimum per-tick distance drop (blocks) that counts as "making progress". */
 	private static final double PROGRESS_EPS = 0.02;
+	/** Movement (blocks) above which the cached raycast is considered stale. */
+	private static final double RAYCAST_MOVE_EPS_SQ = 0.5 * 0.5;
+	/** Tick budget between raycasts even if the player didn't move much (safety). */
+	private static final int RAYCAST_MAX_INTERVAL_TICKS = 10;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
 	/** Set to true while the autominer is actively writing the player's input record.
@@ -221,11 +235,16 @@ public final class AutoMiner {
 			pathObstacle = null;
 			stuckTicks = 0;
 			lastDistToTarget = Double.POSITIVE_INFINITY;
+			// Invalidate cached raycast so APPROACH does a fresh one immediately.
+			lastRayPlayerX = Double.NaN;
+			lastRayTarget = null;
+			ticksSinceRaycast = RAYCAST_MAX_INTERVAL_TICKS;
 		}
 
 		if (currentTarget == null) {
 			// Nothing to do — restore neutral input.
 			setDrive(null);
+			pathObstacle = null;
 			return;
 		}
 
@@ -278,12 +297,12 @@ public final class AutoMiner {
 		boolean inReach = distSq <= reach * reach;
 
 		if (!inReach) {
-			// === Path-blocked obstacle mining ===
-			// If we're stuck (no progress for a few ticks) AND the way forward is
-			// blocked, mine the obstacle directly in our path instead of trying to
-			// walk into it. This is the "dig to the ore" behavior the previous
-			// implementation lacked — before this, the autominer would walk into
-			// a wall, fail to jump it, and stand there forever.
+			// === Proactive path-clear: every few ticks, raycast from eye to ore and
+			// pre-emptively mine the first solid block on the path. This is how the
+			// bot "digs to the ore through a cave" rather than walking into a wall
+			// and standing there. The raycast is cached and only re-run when the
+			// player has moved, the target changed, or RAYCAST_MAX_INTERVAL_TICKS
+			// passed — see shouldRaycast().
 			double distNow = Math.sqrt(distSq);
 			if (distNow < lastDistToTarget - PROGRESS_EPS) {
 				stuckTicks = 0;
@@ -291,37 +310,63 @@ public final class AutoMiner {
 				stuckTicks++;
 			}
 			lastDistToTarget = distNow;
+			ticksSinceRaycast++;
 
-			// Refresh / clear pathObstacle each tick: if the obstacle no longer exists
-			// (we mined it, it got mined by someone else, the chunk changed), drop it.
-			if (pathObstacle != null) {
-				BlockState obs = level.getBlockState(pathObstacle);
-				if (obs.isAir() || obs.getCollisionShape(level, pathObstacle).isEmpty()) {
-					if (miningTarget != null && miningTarget.equals(pathObstacle)) {
-						gm.stopDestroyBlock();
-						miningTarget = null;
-					}
-					pathObstacle = null;
-					stuckTicks = 0;
+			// If we have a cached obstacle but it's gone (we mined it, chunk
+			// changed, someone else dug it), invalidate the cache.
+			if (pathObstacle != null && !isPathObstacleStillSolid(level, pathObstacle)) {
+				if (miningTarget != null && miningTarget.equals(pathObstacle)) {
+					gm.stopDestroyBlock();
+					miningTarget = null;
 				}
+				pathObstacle = null;
+				stuckTicks = 0;
+				// Force an immediate re-raycast on the next branch — there might
+				// be another obstacle right behind the one we just broke.
+				ticksSinceRaycast = RAYCAST_MAX_INTERVAL_TICKS;
 			}
 
-			if (pathObstacle == null && stuckTicks >= STUCK_TICKS_THRESHOLD) {
-				// Pick the closest path-blocking block between the player and the target.
+			// Decide whether we need to (re-)raycast. We do NOT raycast every tick
+			// — player position barely changes tick-to-tick so the result would
+			// be identical. We re-raycast when: target changed, player moved >
+			// RAYCAST_MOVE_EPS, RAYCAST_MAX_INTERVAL_TICKS elapsed, or we just
+			// invalidated the cached obstacle. This costs <100 lookups/sec at the
+			// p99 of normal play, vs. millions/sec the vanilla chunk mesher does.
+			boolean targetChanged = !currentTarget.equals(lastRayTarget);
+			boolean playerMoved = Double.isNaN(lastRayPlayerX) ||
+					(sqr(player.getX() - lastRayPlayerX)
+						+ sqr(player.getY() - lastRayPlayerY)
+						+ sqr(player.getZ() - lastRayPlayerZ)) > RAYCAST_MOVE_EPS_SQ;
+			boolean timeoutDue = ticksSinceRaycast >= RAYCAST_MAX_INTERVAL_TICKS;
+			boolean shouldRaycast = pathObstacle == null && (targetChanged || playerMoved || timeoutDue);
+
+			if (shouldRaycast) {
 				BlockPos obstacle = findPathObstacle(level, player, currentTarget);
+				lastRayPlayerX = player.getX();
+				lastRayPlayerY = player.getY();
+				lastRayPlayerZ = player.getZ();
+				lastRayTarget = currentTarget;
+				ticksSinceRaycast = 0;
 				if (obstacle != null) {
 					pathObstacle = obstacle;
 					pathObstacleFace = pickFace(level, obstacle, eye);
-					// Stop any mining we had going on; we're switching targets.
 					if (miningTarget != null) {
 						gm.stopDestroyBlock();
 						miningTarget = null;
 					}
+				} else if (stuckTicks >= STUCK_TICKS_THRESHOLD) {
+					// No line-of-sight obstacle but we're stuck — try the foot-level
+					// block ahead (e.g. fence, slab) as a fallback so we don't freeze.
+					BlockPos near = blockDirectlyInFrontFeet(level, player);
+					if (near != null) {
+						pathObstacle = near;
+						pathObstacleFace = pickFace(level, near, eye);
+					}
 				}
 			}
 
 			if (pathObstacle != null) {
-				// While digging an obstacle: stand still, aim at the obstacle, mine it.
+				// Aim at the obstacle.
 				Vec3 obstCenter = new Vec3(pathObstacle.getX() + 0.5,
 						pathObstacle.getY() + 0.5, pathObstacle.getZ() + 0.5);
 				float oYaw = yawTo(eye, obstCenter);
@@ -329,18 +374,40 @@ public final class AutoMiner {
 				applyHumanRotation(player, oYaw, oPitch, cfg);
 				float oYawErr = wrapDeg(oYaw - player.getYRot());
 				float oPitchErr = oPitch - player.getXRot();
-				setDrive(Input.EMPTY);
 				double obstDistSq = eye.distanceToSqr(obstCenter);
-				if (Math.abs(oYawErr) <= AIM_OK_DEG && Math.abs(oPitchErr) <= AIM_OK_DEG
-						&& obstDistSq <= reach * reach) {
-					if (miningTarget == null || !miningTarget.equals(pathObstacle)) {
-						gm.startDestroyBlock(pathObstacle, pathObstacleFace);
-						miningTarget = pathObstacle;
-					} else {
-						gm.continueDestroyBlock(pathObstacle, pathObstacleFace);
+				boolean obstInReach = obstDistSq <= reach * reach;
+
+				if (obstInReach) {
+					// In reach — stand still and mine.
+					setDrive(Input.EMPTY);
+					if (Math.abs(oYawErr) <= AIM_OK_DEG && Math.abs(oPitchErr) <= AIM_OK_DEG) {
+						if (miningTarget == null || !miningTarget.equals(pathObstacle)) {
+							gm.startDestroyBlock(pathObstacle, pathObstacleFace);
+							miningTarget = pathObstacle;
+						} else {
+							gm.continueDestroyBlock(pathObstacle, pathObstacleFace);
+						}
 					}
+					state = State.MINE;
+				} else {
+					// Out of reach — walk toward the obstacle. Releases any in-progress
+					// mining since we're no longer aiming at the same block.
+					if (miningTarget != null) {
+						gm.stopDestroyBlock();
+						miningTarget = null;
+					}
+					boolean canWalk = Math.abs(oYawErr) <= WALK_AIM_DEG;
+					boolean blockedFeet = canWalk && isBlockedAhead(level, player);
+					setDrive(new Input(
+							/* forward */ canWalk,
+							/* backward */ false,
+							/* left */ false,
+							/* right */ false,
+							/* jump */ blockedFeet,
+							/* shift */ false,
+							/* sprint */ false));
+					state = State.APPROACH;
 				}
-				state = State.MINE;
 				return;
 			}
 
@@ -397,6 +464,8 @@ public final class AutoMiner {
 		stuckTicks = 0;
 		lastDistToTarget = Double.POSITIVE_INFINITY;
 		pathObstacle = null;
+		lastRayPlayerX = Double.NaN;
+		lastRayTarget = null;
 
 		if (Math.abs(yawErr) > AIM_OK_DEG || Math.abs(pitchErr) > AIM_OK_DEG) {
 			state = State.ROTATE;
@@ -708,11 +777,52 @@ public final class AutoMiner {
 		return v;
 	}
 
+	private static double sqr(double v) { return v * v; }
+
+	/**
+	 * Cheaply re-check that a cached path obstacle still has collision (i.e. wasn't
+	 * mined or replaced with air/water). Pulled out of the APPROACH branch so the
+	 * fast-path doesn't have to read state when {@code pathObstacle == null}.
+	 */
+	private static boolean isPathObstacleStillSolid(ClientLevel level, BlockPos pos) {
+		try {
+			BlockState s = level.getBlockState(pos);
+			if (s.isAir()) return false;
+			return !s.getCollisionShape(level, pos).isEmpty();
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/**
+	 * The block right in front of the player's feet, used as a fallback when the
+	 * line-of-sight raycast finds nothing (e.g. a fence post blocking forward motion
+	 * but with a clear line over its top). Returns null if the block ahead is air /
+	 * has no collision.
+	 */
+	private static BlockPos blockDirectlyInFrontFeet(ClientLevel level, net.minecraft.client.player.LocalPlayer player) {
+		double yaw = Math.toRadians(player.getYRot());
+		double fx = -Math.sin(yaw);
+		double fz = Math.cos(yaw);
+		BlockPos pos = BlockPos.containing(
+				player.getX() + fx * 0.7,
+				player.getY() + 0.1,
+				player.getZ() + fz * 0.7);
+		try {
+			BlockState s = level.getBlockState(pos);
+			if (s.isAir()) return null;
+			if (s.getCollisionShape(level, pos).isEmpty()) return null;
+			return pos;
+		} catch (Throwable t) {
+			return null;
+		}
+	}
+
 	/**
 	 * Walk a fixed-step ray from the player's eye toward the target's center and return
 	 * the first solid (collision-non-empty, non-fluid) block on that line. Used by
-	 * APPROACH when the player has been stuck for a few ticks — instead of trying
-	 * to walk through the wall, we mine the wall block in our path.
+	 * APPROACH proactively (with caching) so the bot digs through obstacles between
+	 * itself and the ore instead of standing against a wall.
 	 *
 	 * <p>Returns {@code null} when nothing solid lies between the player and the
 	 * target (in which case the player is probably stuck on something unfixable

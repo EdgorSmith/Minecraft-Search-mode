@@ -32,42 +32,39 @@ public final class XRayHider {
 
 	/** Cached identity set of selected blocks. */
 	private static volatile Map<Block, Boolean> cache = Collections.emptyMap();
-	/** Snapshot of the config selection used to build {@link #cache}; rebuilt only on change. */
-	private static volatile int cachedSelectionStamp = -1;
-	/** Snapshot of the singleBlock id used to build {@link #cache}; rebuilt on change. */
-	private static volatile String cachedSingle = null;
+	/** {@link ConfigManager#version()} value when {@link #cache} was built. Used
+	 *  to skip rebuild work when nothing in the config has changed since the last
+	 *  refresh. The config-version compare is one volatile read + one int compare,
+	 *  vs. O(n) Set.hashCode() each tick which was the old implementation. */
+	private static volatile int cachedConfigVersion = -1;
 	/** Snapshot of the hide flag — used by chunk mesher fast-path. */
 	private static volatile boolean cachedActive = false;
 
-	/** Cheap "is this enabled at all" check for {@link ru.searchmod.client.mixin.BlockMixin}. */
+	/** Cheap "is this enabled at all" check for {@link ru.searchmod.client.mixin.BlockMixin}.
+	 *  Called from chunk-mesh threads, so the underlying field is volatile. */
 	public static boolean active() {
-		// Avoid touching ConfigManager during chunk mesh which can run on worker threads:
-		// cachedActive is updated only on the client tick / GUI toggle.
 		return cachedActive;
 	}
 
-	/** Re-read config + rebuild the identity set. Cheap; safe to call from the client tick. */
+	/**
+	 * Re-read config + rebuild the identity set if (and only if) the config changed
+	 * since the last refresh. Safe to call from the client tick on every tick — it
+	 * short-circuits to two volatile reads + an int compare in the steady state.
+	 */
 	public static void refresh() {
+		int v = ConfigManager.version();
+		if (v == cachedConfigVersion) return;
+		cachedConfigVersion = v;
 		SearchConfig cfg = ConfigManager.get();
 		cachedActive = cfg.enabled && cfg.xrayHideOthers;
 		if (!cachedActive) {
 			cache = Collections.emptyMap();
 			return;
 		}
-		int stamp = cfg.selectedBlocks.hashCode();
-		String single = cfg.singleBlock;
-		if (stamp == cachedSelectionStamp && safeEquals(single, cachedSingle)) return;
-		cachedSelectionStamp = stamp;
-		cachedSingle = single;
-
 		IdentityHashMap<Block, Boolean> next = new IdentityHashMap<>();
 		addBlock(next, cfg.singleBlock);
 		for (String id : cfg.selectedBlocks) addBlock(next, id);
 		cache = next;
-	}
-
-	private static boolean safeEquals(String a, String b) {
-		return a == null ? b == null : a.equals(b);
 	}
 
 	private static void addBlock(Map<Block, Boolean> into, String id) {
