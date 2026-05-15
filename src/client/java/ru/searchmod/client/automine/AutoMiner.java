@@ -18,6 +18,8 @@ import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import ru.searchmod.SearchMod;
 import ru.searchmod.client.config.ConfigManager;
@@ -89,10 +91,32 @@ public final class AutoMiner {
 	private static final double MELEE_REACH = 2.9;
 	/** Cache Direction.values() once — the JDK clones the backing array on every call. */
 	private static final Direction[] DIRS = Direction.values();
+	/**
+	 * Number of ticks the player's actual look-vector raycast must hit the same
+	 * target before we start (or restart) mining it. Acts as a small "settle"
+	 * window so a rotation-mid-tick that happens to swing past the target does
+	 * NOT immediately punch the block. Also protects against the "toggled on,
+	 * mines whatever was in front of me" scenario: even if hitResult points at
+	 * the right block on tick 1, we still wait for tick 2 to confirm.
+	 */
+	private static final int LEGIT_AIM_CONFIRM_TICKS = 2;
+
+	/** BlockPos that {@link Minecraft#hitResult} pointed at on the previous tick,
+	 *  or null if it didn't point at any block. Used to count consecutive
+	 *  confirm-frames before we'll press the dig button. */
+	private static BlockPos lastLookBlock = null;
+	/** How many consecutive ticks {@link #lastLookBlock} stayed the same. */
+	private static int lookBlockStableTicks = 0;
 
 	private static final Random RNG = new Random();
 
 	private enum State { IDLE, ROTATE, APPROACH, MINE, SWAP_PICK, NO_PICK, PAUSE, COMBAT }
+
+	/** Last value of {@link SearchConfig#autoMine} observed in {@link #onClientTick}.
+	 *  Used to edge-detect the OFF->ON transition so we can reset the look tracker
+	 *  on enable, guaranteeing the {@link #LEGIT_AIM_CONFIRM_TICKS} stabilisation
+	 *  window starts from scratch every time the user presses the toggle. */
+	private static boolean prevAutoMineFlag = false;
 
 	private static State state = State.IDLE;
 	private static BlockPos currentTarget = null;
@@ -161,6 +185,38 @@ public final class AutoMiner {
 		drivingInput = in != null;
 	}
 
+	/**
+	 * Returns the current frame's block hit result if (and only if) the player's
+	 * crosshair raycast actually intersects a block. Returns {@code null} for
+	 * entity hits, miss results, or null/stale states. This is the same value
+	 * vanilla uses to decide what a left-click does.
+	 */
+	private static BlockHitResult lookBlockHit(Minecraft mc) {
+		HitResult h = mc.hitResult;
+		if (h == null || h.getType() != HitResult.Type.BLOCK) return null;
+		if (!(h instanceof BlockHitResult bhr)) return null;
+		return bhr;
+	}
+
+	/**
+	 * Track how many consecutive ticks the player's look-ray has landed on the
+	 * same block. The {@link #LEGIT_AIM_CONFIRM_TICKS} constant gates startDestroyBlock
+	 * so a one-frame flicker through a target doesn't trigger a dig.
+	 */
+	private static void updateLookTracker(Minecraft mc) {
+		BlockHitResult bhr = lookBlockHit(mc);
+		BlockPos pos = bhr == null ? null : bhr.getBlockPos();
+		if (pos == null) {
+			lastLookBlock = null;
+			lookBlockStableTicks = 0;
+		} else if (pos.equals(lastLookBlock)) {
+			if (lookBlockStableTicks < Integer.MAX_VALUE) lookBlockStableTicks++;
+		} else {
+			lastLookBlock = pos;
+			lookBlockStableTicks = 1;
+		}
+	}
+
 	/** Called every client tick from {@code SearchModClient}. */
 	public static void onClientTick(Minecraft mc) {
 		SearchConfig cfg = ConfigManager.get();
@@ -168,8 +224,21 @@ public final class AutoMiner {
 		ClientLevel level = mc.level;
 		MultiPlayerGameMode gm = mc.gameMode;
 
+		// Edge-detect the autoMine flag so we can mark this tick as "just enabled".
+		// On that tick the bot will rotate / walk but refuses to send any
+		// startDestroyBlock — the legit-aim confirm timer always starts from zero.
+		boolean autoNow = cfg.autoMine;
+		if (autoNow && !prevAutoMineFlag) {
+			// Force the legit-aim window to require {@link #LEGIT_AIM_CONFIRM_TICKS}
+			// fresh frames before any startDestroyBlock fires. Without this, holding
+			// the B key while crosshair-on-a-block punches it on tick 1.
+			lastLookBlock = null;
+			lookBlockStableTicks = 0;
+		}
+		prevAutoMineFlag = autoNow;
+
 		// Toggling off / unavailable conditions -> stop, restore neutral input.
-		if (!cfg.autoMine || player == null || level == null || gm == null
+		if (!autoNow || player == null || level == null || gm == null
 				|| mc.screen != null /* GUI open -> don't drive */) {
 			setDrive(null);
 			if (gm != null && miningTarget != null) {
@@ -182,8 +251,17 @@ public final class AutoMiner {
 			pathObstacle = null;
 			stuckTicks = 0;
 			lastDistToTarget = Double.POSITIVE_INFINITY;
+			lastLookBlock = null;
+			lookBlockStableTicks = 0;
 			return;
 		}
+
+		// Update the legit-aim tracker every tick (cheap; just reads mc.hitResult
+		// which the game refreshes once per frame already). Used to gate
+		// startDestroyBlock so we only mine when the player's actual look ray
+		// hits the block we intend to break — same way a real player has to
+		// aim at a block before holding left-click does anything.
+		updateLookTracker(mc);
 
 		if (noPickChatCooldown > 0) noPickChatCooldown--;
 		if (hazardChatCooldown > 0) hazardChatCooldown--;
@@ -381,12 +459,29 @@ public final class AutoMiner {
 					// In reach — stand still and mine.
 					setDrive(Input.EMPTY);
 					if (Math.abs(oYawErr) <= AIM_OK_DEG && Math.abs(oPitchErr) <= AIM_OK_DEG) {
-						if (miningTarget == null || !miningTarget.equals(pathObstacle)) {
-							gm.startDestroyBlock(pathObstacle, pathObstacleFace);
-							miningTarget = pathObstacle;
-						} else {
-							gm.continueDestroyBlock(pathObstacle, pathObstacleFace);
+						// Legit-aim gate: only press dig if the player's REAL look
+						// ray is hitting the obstacle. Avoids "mining through walls"
+						// and "fires on toggle-on".
+						BlockHitResult hr = lookBlockHit(mc);
+						if (hr != null && pathObstacle.equals(hr.getBlockPos())
+								&& lookBlockStableTicks >= LEGIT_AIM_CONFIRM_TICKS) {
+							Direction realFace = hr.getDirection();
+							pathObstacleFace = realFace; // keep cached face in sync
+							if (miningTarget == null || !miningTarget.equals(pathObstacle)) {
+								gm.startDestroyBlock(pathObstacle, realFace);
+								miningTarget = pathObstacle;
+							} else {
+								gm.continueDestroyBlock(pathObstacle, realFace);
+							}
+						} else if (miningTarget != null) {
+							// We were mining but aim drifted off — release immediately
+							// so we don't keep punching the wrong block.
+							gm.stopDestroyBlock();
+							miningTarget = null;
 						}
+					} else if (miningTarget != null) {
+						gm.stopDestroyBlock();
+						miningTarget = null;
 					}
 					state = State.MINE;
 				} else {
@@ -487,11 +582,25 @@ public final class AutoMiner {
 			}
 			return;
 		}
-		if (miningTarget == null || !miningTarget.equals(currentTarget)) {
-			gm.startDestroyBlock(currentTarget, currentFace);
-			miningTarget = currentTarget;
-		} else {
-			gm.continueDestroyBlock(currentTarget, currentFace);
+		// Legit-aim gate: same as obstacle mining — only press dig if the player's
+		// real look-vector raycast lands on currentTarget. Vanilla mining is gated
+		// by `mc.hitResult` for the exact same reason; without this we can punch
+		// blocks behind/in-front-of the intended ore and look like a cheat.
+		BlockHitResult hr = lookBlockHit(mc);
+		if (hr != null && currentTarget.equals(hr.getBlockPos())
+				&& lookBlockStableTicks >= LEGIT_AIM_CONFIRM_TICKS) {
+			Direction realFace = hr.getDirection();
+			currentFace = realFace;
+			if (miningTarget == null || !miningTarget.equals(currentTarget)) {
+				gm.startDestroyBlock(currentTarget, realFace);
+				miningTarget = currentTarget;
+			} else {
+				gm.continueDestroyBlock(currentTarget, realFace);
+			}
+		} else if (miningTarget != null) {
+			// Aim drifted off the ore — release; ROTATE will re-aim next tick.
+			gm.stopDestroyBlock();
+			miningTarget = null;
 		}
 		state = State.MINE;
 	}

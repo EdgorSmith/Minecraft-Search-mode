@@ -246,8 +246,20 @@ public final class SearchScanner {
 				}
 				if (best[0] != null) blockHits.add(best[0]);
 			} else {
+				// Multi-mode: scan chunks **closest-first** so that when we hit
+				// {@code hardCap} (which happens for "common" selections like stone
+				// at large radii), the kept matches are the NEAR ones — not whichever
+				// chunk happened to come first in (dz, dx) iteration. Without this,
+				// a player with limit=64 in a 16-chunk radius would see ores from
+				// the far corner of the scanned cube instead of from right next to
+				// them. The cost is a single O(C log C) sort over loaded chunks,
+				// which is negligible vs the per-block scan inside.
+				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
+				ordered.sort((a, b) -> Double.compare(
+						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
+						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
 				outer:
-				for (LevelChunk chunk : job.chunks) {
+				for (LevelChunk chunk : ordered) {
 					if (scanChunk(chunk, job.selectedBlocks, blockHits, hardCap)) {
 						break outer;
 					}
