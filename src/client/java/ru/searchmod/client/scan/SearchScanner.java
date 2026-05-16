@@ -43,11 +43,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Each {@link ScanResult.BlockTarget} carries a precomputed {@link AABB} so the
  * renderer never allocates one per frame; combined with frustum culling in the
  * renderer this is the main FPS-stability improvement.
- *
- * <p>"1 block" mode ({@link SearchConfig#singleMode}) takes a completely separate path
- * inside this class — it never touches {@link SearchConfig#selectedBlocks} or the
- * existing entity scan, so the original behavior is preserved exactly when single
- * mode is off.
  */
 public final class SearchScanner {
 	public static final int SCAN_INTERVAL_TICKS = 20; // ~1 scan per second
@@ -125,26 +120,12 @@ public final class SearchScanner {
 		// IdentityHashMap: Block instances are registry singletons; identity comparison
 		// is faster than HashMap's hash + equals on a non-final Object.hashCode.
 		Map<Block, float[]> selectedBlockMap = new IdentityHashMap<>();
-		boolean singleMode = cfg.singleMode;
-		if (singleMode) {
-			String id = cfg.singleBlock;
-			if (id != null && !id.isEmpty()) {
-				ResourceLocation rl = ResourceLocation.tryParse(id);
-				if (rl != null) {
-					Block b = BuiltInRegistries.BLOCK.getValue(rl);
-					if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-						selectedBlockMap.put(b, colorForId(id));
-					}
-				}
-			}
-		} else {
-			for (String id : cfg.selectedBlocks) {
-				ResourceLocation rl = ResourceLocation.tryParse(id);
-				if (rl == null) continue;
-				Block b = BuiltInRegistries.BLOCK.getValue(rl);
-				if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-					selectedBlockMap.put(b, colorForId(id));
-				}
+		for (String id : cfg.selectedBlocks) {
+			ResourceLocation rl = ResourceLocation.tryParse(id);
+			if (rl == null) continue;
+			Block b = BuiltInRegistries.BLOCK.getValue(rl);
+			if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
+				selectedBlockMap.put(b, colorForId(id));
 			}
 		}
 		Set<String> selectedEntityIds = new HashSet<>(cfg.selectedEntities);
@@ -176,7 +157,7 @@ public final class SearchScanner {
 
 		int limit = cfg.limit;
 		return new ScanJob(chunks, entities, selectedBlockMap, selectedEntityIds,
-				eyeX, eyeY, eyeZ, limit, singleMode);
+				eyeX, eyeY, eyeZ, limit);
 	}
 
 	private record ScanJob(
@@ -187,8 +168,7 @@ public final class SearchScanner {
 			double eyeX,
 			double eyeY,
 			double eyeZ,
-			int limit,
-			boolean singleMode
+			int limit
 	) {}
 
 	private static ScanResult runScan(ScanJob job) {
@@ -201,52 +181,34 @@ public final class SearchScanner {
 		int blockCap = job.limit > 0 ? job.limit : ABSOLUTE_HARD_CAP;
 
 		if (!job.selectedBlocks.isEmpty()) {
-			if (job.singleMode) {
-				// Single-block fast path: track only the current best (closest) hit.
-				// Chunks are sorted closest-first below so we can early-out per chunk:
-				// if a chunk's nearest-XZ corner is already farther than the current
-				// best hit, no block in that chunk can ever be closer.
-				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
-				ordered.sort((a, b) -> Double.compare(
-						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
-						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
-				ScanResult.BlockTarget[] best = new ScanResult.BlockTarget[]{ null };
-				double[] bestDist = new double[]{ Double.POSITIVE_INFINITY };
-				for (LevelChunk chunk : ordered) {
-					if (chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) > bestDist[0]) break;
-					scanChunkNearest(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, best, bestDist);
+			// Nearest-first scan: process chunks in order of closest XZ to the player
+			// and accumulate hits into a bounded max-heap on squared distance. Once
+			// the heap holds {@code blockCap} entries, any new candidate replaces the
+			// current farthest only if it's strictly closer. This means the lower the
+			// limit the closer-to-player the retained set is, exactly what the user
+			// expects: smaller limit → only closest, bigger limit → reaches further.
+			List<LevelChunk> ordered = new ArrayList<>(job.chunks);
+			ordered.sort((a, b) -> Double.compare(
+					chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
+					chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
+
+			// Max-heap by distSq: peek() returns the FARTHEST kept hit.
+			PriorityQueue<BlockHeapEntry> heap = new PriorityQueue<>(
+					Comparator.comparingDouble((BlockHeapEntry e) -> e.distSq).reversed());
+
+			for (LevelChunk chunk : ordered) {
+				// Chunk-level prune: once the heap is full, any chunk whose nearest XZ
+				// corner is already farther than the heap's farthest hit can be
+				// skipped entirely — nothing in it could ever beat the worst element.
+				if (heap.size() >= blockCap
+						&& chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) >= heap.peek().distSq) {
+					break;
 				}
-				if (best[0] != null) blockHits.add(best[0]);
-			} else {
-				// Nearest-first scan: process chunks in order of closest XZ to the player
-				// and accumulate hits into a bounded max-heap on squared distance. Once
-				// the heap holds {@code blockCap} entries, any new candidate replaces the
-				// current farthest only if it's strictly closer. This means the lower the
-				// limit the closer-to-player the retained set is, exactly what the user
-				// expects: smaller limit → only closest, bigger limit → reaches further.
-				List<LevelChunk> ordered = new ArrayList<>(job.chunks);
-				ordered.sort((a, b) -> Double.compare(
-						chunkXZMinDistSq(a.getPos(), eyeX, eyeZ),
-						chunkXZMinDistSq(b.getPos(), eyeX, eyeZ)));
-
-				// Max-heap by distSq: peek() returns the FARTHEST kept hit.
-				PriorityQueue<BlockHeapEntry> heap = new PriorityQueue<>(
-						Comparator.comparingDouble((BlockHeapEntry e) -> e.distSq).reversed());
-
-				for (LevelChunk chunk : ordered) {
-					// Chunk-level prune: once the heap is full, any chunk whose nearest XZ
-					// corner is already farther than the heap's farthest hit can be
-					// skipped entirely — nothing in it could ever beat the worst element.
-					if (heap.size() >= blockCap
-							&& chunkXZMinDistSq(chunk.getPos(), eyeX, eyeZ) >= heap.peek().distSq) {
-						break;
-					}
-					scanChunkBounded(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, heap, blockCap);
-				}
-
-				blockHits = new ArrayList<>(heap.size());
-				for (BlockHeapEntry e : heap) blockHits.add(e.target);
+				scanChunkBounded(chunk, job.selectedBlocks, eyeX, eyeY, eyeZ, heap, blockCap);
 			}
+
+			blockHits = new ArrayList<>(heap.size());
+			for (BlockHeapEntry e : heap) blockHits.add(e.target);
 		}
 
 		List<ScanResult.EntityTarget> entityHits = new ArrayList<>();
@@ -286,7 +248,7 @@ public final class SearchScanner {
 		// per-kind split, which dropped close-by entities whenever there were a few
 		// thousand selected blocks around. "Nearest of either kind" matches what the
 		// user actually wants out of the limit slider.
-		if (!job.singleMode && job.limit > 0) {
+		if (job.limit > 0) {
 			int totalLimit = job.limit;
 			int total = blockHits.size() + entityHits.size();
 			if (total > totalLimit) {
@@ -386,63 +348,13 @@ public final class SearchScanner {
 		}
 	}
 
-	/**
-	 * Single-block "nearest" chunk scan. Updates {@code best[0]} / {@code bestDist[0]}
-	 * in place whenever a closer match is found. The palette pre-filter is identical
-	 * to the multi-target scan, so chunks/sections without the target block are
-	 * skipped entirely.
-	 */
-	private static void scanChunkNearest(LevelChunk chunk, Map<Block, float[]> selected,
-										 double eyeX, double eyeY, double eyeZ,
-										 ScanResult.BlockTarget[] best, double[] bestDist) {
-		ChunkPos cp = chunk.getPos();
-		int baseX = cp.getMinBlockX();
-		int baseZ = cp.getMinBlockZ();
-		LevelChunkSection[] sections = chunk.getSections();
-		int minSectionY = chunk.getMinSectionY();
-		for (int sIdx = 0; sIdx < sections.length; sIdx++) {
-			LevelChunkSection section = sections[sIdx];
-			if (section == null || section.hasOnlyAir()) continue;
-			if (!sectionMaybeHasAny(section, selected)) continue;
-			int baseY = (minSectionY + sIdx) * 16;
-			// See scanChunk: defensive skip on concurrent palette mutation.
-			try {
-				for (int y = 0; y < 16; y++) {
-					for (int z = 0; z < 16; z++) {
-						for (int x = 0; x < 16; x++) {
-							BlockState state = section.getBlockState(x, y, z);
-							Block b = state.getBlock();
-							float[] col = selected.get(b);
-							if (col == null) continue;
-							int wx = baseX + x;
-							int wy = baseY + y;
-							int wz = baseZ + z;
-							double dx = wx + 0.5 - eyeX;
-							double dy = wy + 0.5 - eyeY;
-							double dz = wz + 0.5 - eyeZ;
-							double d2 = dx * dx + dy * dy + dz * dz;
-							if (d2 < bestDist[0]) {
-								bestDist[0] = d2;
-								BlockPos pos = new BlockPos(wx, wy, wz);
-								best[0] = new ScanResult.BlockTarget(pos, b, makeBox(pos),
-										col[0], col[1], col[2]);
-							}
-						}
-					}
-				}
-			} catch (Throwable t) {
-				// Concurrent mutation — skip this section.
-			}
-		}
-	}
-
 	private static AABB makeBox(BlockPos pos) {
 		return new AABB(pos).inflate(BLOCK_BOX_INFLATE);
 	}
 
 	/** Min squared XZ-plane distance from a chunk to the given eye position.
-	 *  Used by the single-mode nearest scan to skip whole chunks that can't possibly
-	 *  contain a closer match than the current best. */
+	 *  Used by chunk-level pruning so chunks that can't possibly contain a closer
+	 *  match than the current heap's farthest hit are skipped entirely. */
 	private static double chunkXZMinDistSq(ChunkPos cp, double eyeX, double eyeZ) {
 		double minX = cp.getMinBlockX();
 		double maxX = minX + 15.0;
