@@ -3,7 +3,6 @@ package ru.searchmod.client.gui;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.EditBox;
-import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -17,8 +16,10 @@ import ru.searchmod.client.config.SearchConfig;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -27,7 +28,7 @@ import java.util.Set;
  * <p>Layout:
  * <pre>
  *  +-------------------- title bar (drag) ----------------- X +
- *  | [BLOCKS] [ENTITIES] [1 BLOCK] [SETTINGS]                 |
+ *  | [BLOCKS] [ENTITIES] [SELECTED] [SETTINGS]                |
  *  | [search ............................................. ] |
  *  | [x] minecraft:diamond_ore         #colored               |
  *  | [ ] minecraft:emerald_ore                                |
@@ -35,9 +36,9 @@ import java.util.Set;
  *  +----------------------------------------------------------+
  * </pre>
  *
- * <p>The {@code 1 BLOCK} tab uses single-select semantics (radio): clicking a row sets
- * {@link SearchConfig#singleBlock}. The actual highlighting is gated by
- * {@link SearchConfig#singleMode}, which is toggled from the SETTINGS tab.
+ * <p>The {@code SELECTED} tab shows two stacked sections — BLOCKS on top, ENTITIES on
+ * bottom — each listing only the items currently in the corresponding selection set.
+ * Clicking a row removes it from the selection (quick toggle-off without searching).
  */
 public class SearchScreen extends Screen {
 	private static final int W = 260;
@@ -50,16 +51,19 @@ public class SearchScreen extends Screen {
 	private static final int TITLE_BG_DIS = 0xFF555570;
 	private static final int TAB_BG = 0xFF202028;
 	private static final int TAB_BG_ACTIVE = 0xFF3060A0;
+	private static final int SECTION_BG = 0xFF181822;
 	private static final int LINE = 0xFF40404A;
 	private static final int TEXT_PRIMARY = 0xFFFFFFFF;
 	private static final int TEXT_SECONDARY = 0xFFBFBFC8;
 	private static final int CHECK_ON = 0xFF44CC44;
 	private static final int CHECK_OFF = 0xFF333340;
+	private static final int X_BTN = 0xFFAA3333;
+	private static final int X_BTN_HOVER = 0xFFCC4444;
 
 	private enum Tab {
 		BLOCKS("BLOCKS"),
 		ENTITIES("ENTITIES"),
-		SINGLE("1 BLOCK"),
+		SELECTED("SELECTED"),
 		SETTINGS("SETTINGS");
 
 		final String label;
@@ -68,12 +72,11 @@ public class SearchScreen extends Screen {
 
 	/** Vertical spacing for a settings row. */
 	private static final int SETTINGS_ROW_H = 18;
-	/** Number of toggle rows in the SETTINGS tab (Module/Tracers/Boxes/X-Ray/SingleMode/AutoMine). */
-	private static final int SETTINGS_TOGGLE_COUNT = 6;
+	/** Number of toggle rows in the SETTINGS tab. */
+	private static final int SETTINGS_TOGGLE_COUNT = 5;
 	/**
 	 * Offset (from top of content area = panelY + TITLE_H + TAB_H) of the limit slider.
 	 * Leaves enough room for the toggle rows and a small gap for the "Limit:" label.
-	 * Toggle block bottom = 6 + 18*N + 14; +12 gap before slider.
 	 */
 	private static final int SLIDER_DY = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT + 14;
 	/** Offset of the "REMOVE LIMIT" button (below the slider). */
@@ -94,8 +97,13 @@ public class SearchScreen extends Screen {
 
 	private final List<Item> allBlocks = new ArrayList<>();
 	private final List<Item> allEntities = new ArrayList<>();
+	private final Map<String, Item> blockById = new HashMap<>();
+	private final Map<String, Item> entityById = new HashMap<>();
 	private List<Item> filtered = new ArrayList<>();
 	private int listScroll = 0;
+	/** Independent scrolls for the two stacked sections of the SELECTED tab. */
+	private int selectedBlocksScroll = 0;
+	private int selectedEntitiesScroll = 0;
 
 	private record Item(String id, String displayName) {}
 
@@ -113,7 +121,9 @@ public class SearchScreen extends Screen {
 			for (ResourceLocation rl : BuiltInRegistries.BLOCK.keySet()) {
 				Block b = BuiltInRegistries.BLOCK.getValue(rl);
 				if (b == null || b == net.minecraft.world.level.block.Blocks.AIR) continue;
-				allBlocks.add(new Item(rl.toString(), b.getName().getString()));
+				Item item = new Item(rl.toString(), b.getName().getString());
+				allBlocks.add(item);
+				blockById.put(item.id(), item);
 			}
 			allBlocks.sort(Comparator.comparing(Item::id));
 		}
@@ -121,7 +131,9 @@ public class SearchScreen extends Screen {
 			for (ResourceLocation rl : BuiltInRegistries.ENTITY_TYPE.keySet()) {
 				EntityType<?> t = BuiltInRegistries.ENTITY_TYPE.getValue(rl);
 				if (t == null) continue;
-				allEntities.add(new Item(rl.toString(), t.getDescription().getString()));
+				Item item = new Item(rl.toString(), t.getDescription().getString());
+				allEntities.add(item);
+				entityById.put(item.id(), item);
 			}
 			allEntities.sort(Comparator.comparing(Item::id));
 		}
@@ -154,38 +166,40 @@ public class SearchScreen extends Screen {
 
 	private List<Item> activeSource() {
 		return switch (tab) {
-			case BLOCKS, SINGLE -> allBlocks;
+			case BLOCKS -> allBlocks;
 			case ENTITIES -> allEntities;
-			case SETTINGS -> allBlocks; // unused; SETTINGS doesn't render the list
+			case SELECTED, SETTINGS -> allBlocks; // unused; not rendered as a single list
 		};
 	}
 
-	/** Returns the multi-select set for the current list tab, or {@code null} for SINGLE/SETTINGS. */
+	/** Returns the multi-select set for the current list tab, or {@code null} otherwise. */
 	private Set<String> activeSelection() {
 		return switch (tab) {
 			case BLOCKS -> ConfigManager.get().selectedBlocks;
 			case ENTITIES -> ConfigManager.get().selectedEntities;
-			case SINGLE, SETTINGS -> null;
+			case SELECTED, SETTINGS -> null;
 		};
 	}
 
 	private void refreshFilter() {
 		String q = searchBox == null ? "" : searchBox.getValue().toLowerCase(Locale.ROOT);
 		filtered.clear();
-		for (Item it : activeSource()) {
-			if (q.isEmpty()
-					|| it.id().toLowerCase(Locale.ROOT).contains(q)
-					|| it.displayName().toLowerCase(Locale.ROOT).contains(q)) {
-				filtered.add(it);
+		if (tab == Tab.BLOCKS || tab == Tab.ENTITIES) {
+			for (Item it : activeSource()) {
+				if (q.isEmpty()
+						|| it.id().toLowerCase(Locale.ROOT).contains(q)
+						|| it.displayName().toLowerCase(Locale.ROOT).contains(q)) {
+					filtered.add(it);
+				}
 			}
 		}
 		listScroll = 0;
 	}
 
 	private void updateWidgetVisibility() {
-		boolean listTab = tab != Tab.SETTINGS;
-		searchBox.visible = listTab;
-		searchBox.active = listTab;
+		boolean searchVisible = tab == Tab.BLOCKS || tab == Tab.ENTITIES;
+		searchBox.visible = searchVisible;
+		searchBox.active = searchVisible;
 		limitSlider.visible = tab == Tab.SETTINGS;
 		limitSlider.active = tab == Tab.SETTINGS;
 	}
@@ -193,7 +207,6 @@ public class SearchScreen extends Screen {
 	private void movePanel(int dx, int dy) {
 		panelX = clampX(panelX + dx);
 		panelY = clampY(panelY + dy);
-		// reposition widgets
 		searchBox.setX(panelX + 6);
 		searchBox.setY(panelY + TITLE_H + TAB_H + 4);
 		limitSlider.setX(panelX + 12);
@@ -207,18 +220,14 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
-		// Render world behind transparent panel
 		super.render(g, mouseX, mouseY, partialTick);
 
-		// Panel background
 		g.fill(panelX, panelY, panelX + W, panelY + H, BG);
-		// Title bar
 		SearchConfig cfg = ConfigManager.get();
 		g.fill(panelX, panelY, panelX + W, panelY + TITLE_H, cfg.enabled ? TITLE_BG : TITLE_BG_DIS);
 		String title = cfg.enabled ? "Search Mod (ON)" : "Search Mod (OFF)";
 		g.drawString(this.font, title, panelX + 6, panelY + 4, TEXT_PRIMARY, false);
 
-		// Close X
 		boolean overClose = inside(mouseX, mouseY, panelX + W - 14, panelY + 2, 12, 12);
 		g.drawString(this.font, "X", panelX + W - 10, panelY + 4,
 				overClose ? 0xFFFF5555 : TEXT_PRIMARY, false);
@@ -243,14 +252,12 @@ public class SearchScreen extends Screen {
 					TEXT_PRIMARY, false);
 		}
 
-		// Tab separator line
 		g.fill(panelX, panelY + TITLE_H + TAB_H, panelX + W, panelY + TITLE_H + TAB_H + 1, LINE);
 
-		// Content
-		if (tab == Tab.SETTINGS) {
-			renderSettings(g, mouseX, mouseY);
-		} else {
-			renderList(g, mouseX, mouseY);
+		switch (tab) {
+			case SETTINGS -> renderSettings(g, mouseX, mouseY);
+			case SELECTED -> renderSelected(g, mouseX, mouseY);
+			case BLOCKS, ENTITIES -> renderList(g, mouseX, mouseY);
 		}
 	}
 
@@ -264,14 +271,11 @@ public class SearchScreen extends Screen {
 		drawToggleRow(g, cx, cy + row * 1, mx, my, "Tracers (lines)", cfg.tracers);
 		drawToggleRow(g, cx, cy + row * 2, mx, my, "Outline boxes",  cfg.boxes);
 		drawToggleRow(g, cx, cy + row * 3, mx, my, "X-Ray (through walls)", cfg.xray);
-		drawToggleRow(g, cx, cy + row * 4, mx, my, "Single block (1) mode", cfg.singleMode);
-		drawToggleRow(g, cx, cy + row * 5, mx, my, "Auto Miner (B)", cfg.autoMine);
+		drawToggleRow(g, cx, cy + row * 4, mx, my, "Auto Miner (B)", cfg.autoMine);
 
-		// Limit label (above slider)
 		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
 		g.drawString(this.font, limitTxt, cx, panelY + TITLE_H + TAB_H + SLIDER_DY - 12, TEXT_PRIMARY, false);
 
-		// "Unlimited" button
 		int ubx = panelX + 12;
 		int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
 		int ubw = (W - 24);
@@ -283,20 +287,12 @@ public class SearchScreen extends Screen {
 		int sw = this.font.width(s);
 		g.drawString(this.font, s, ubx + (ubw - sw) / 2, uby + 4, TEXT_PRIMARY, false);
 
-		// Help text
 		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
 		g.drawString(this.font, "Scan radius: " + cfg.scanRadius + " chunks",
 				cx, hy, TEXT_PRIMARY, false);
-		String singleHint = cfg.singleMode
-				? ("Single: " + shortBlockId(cfg.singleBlock))
-				: "Single mode OFF — see '1 BLOCK' tab to pick";
-		g.drawString(this.font, singleHint, cx, hy + 12, TEXT_SECONDARY, false);
-	}
-
-	private static String shortBlockId(String id) {
-		if (id == null || id.isEmpty()) return "<none>";
-		int colon = id.indexOf(':');
-		return colon >= 0 ? id.substring(colon + 1) : id;
+		g.drawString(this.font, "Selected: " + cfg.selectedBlocks.size() + " blocks, "
+						+ cfg.selectedEntities.size() + " entities",
+				cx, hy + 12, TEXT_SECONDARY, false);
 	}
 
 	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
@@ -315,7 +311,6 @@ public class SearchScreen extends Screen {
 		int y1 = panelY + H - 4;
 		g.fill(x0, y0, x1, y1, 0xFF14141A);
 		Set<String> sel = activeSelection();
-		String single = (tab == Tab.SINGLE) ? ConfigManager.get().singleBlock : null;
 
 		int rowsVisible = (y1 - y0) / ROW_H;
 		int total = filtered.size();
@@ -329,19 +324,10 @@ public class SearchScreen extends Screen {
 			int ry = y0 + i * ROW_H;
 			boolean hover = inside(mx, my, x0, ry, x1 - x0, ROW_H);
 			if (hover) g.fill(x0, ry, x1, ry + ROW_H, 0xFF242430);
-			boolean on = (sel != null)
-					? sel.contains(item.id())
-					: item.id().equals(single);
-			if (tab == Tab.SINGLE) {
-				// Radio indicator: filled circle when chosen.
-				g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
-				g.fill(x0 + 6, ry + 4, x0 + 12, ry + 10, on ? 0xFF66FF66 : 0xFF1A1A22);
-			} else {
-				g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
-				g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
-			}
+			boolean on = sel != null && sel.contains(item.id());
+			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
+			g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
 			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
-			// Truncate to fit
 			int maxW = x1 - (x0 + 18) - 4;
 			while (this.font.width(label) > maxW && label.length() > 4) {
 				label = label.substring(0, label.length() - 2);
@@ -350,7 +336,6 @@ public class SearchScreen extends Screen {
 		}
 		g.disableScissor();
 
-		// Scrollbar
 		if (maxScroll > 0) {
 			int sbX = x1 - 3;
 			int sbH = (y1 - y0);
@@ -360,19 +345,114 @@ public class SearchScreen extends Screen {
 			g.fill(sbX, thumbY, sbX + 3, thumbY + thumbH, 0xFF6080C0);
 		}
 
-		// Footer info
 		int sy = y1 - 10;
-		String info;
-		if (tab == Tab.SINGLE) {
-			SearchConfig cfg = ConfigManager.get();
-			info = (cfg.singleMode ? "mode ON " : "mode OFF ")
-					+ "|  picked: " + shortBlockId(cfg.singleBlock)
-					+ "  |  showing " + total;
-		} else {
-			info = "selected " + (sel == null ? 0 : sel.size()) + "  |  showing " + total
-					+ (tab == Tab.BLOCKS ? " blocks" : " entities");
-		}
+		String info = "selected " + (sel == null ? 0 : sel.size()) + "  |  showing " + total
+				+ (tab == Tab.BLOCKS ? " blocks" : " entities");
 		g.drawString(this.font, info, panelX + 6, sy, TEXT_SECONDARY, false);
+	}
+
+	/**
+	 * SELECTED tab layout: two stacked panes — BLOCKS on top, ENTITIES on bottom,
+	 * each with its own header, scrollbar, and click-to-remove rows.
+	 */
+	private void renderSelected(GuiGraphics g, int mx, int my) {
+		SearchConfig cfg = ConfigManager.get();
+		int contentTop = panelY + TITLE_H + TAB_H + 4;
+		int contentBottom = panelY + H - 4;
+		int contentHeight = contentBottom - contentTop;
+		int headerH = 12;
+		int halfH = contentHeight / 2;
+
+		// BLOCKS section (top)
+		int bTop = contentTop;
+		int bBottom = contentTop + halfH - 2;
+		drawSelectedSection(g, mx, my,
+				"BLOCKS (" + cfg.selectedBlocks.size() + ")",
+				bTop, bBottom, headerH,
+				toItems(cfg.selectedBlocks, blockById),
+				selectedBlocksScroll);
+
+		// ENTITIES section (bottom)
+		int eTop = bBottom + 4;
+		int eBottom = contentBottom;
+		drawSelectedSection(g, mx, my,
+				"ENTITIES (" + cfg.selectedEntities.size() + ")",
+				eTop, eBottom, headerH,
+				toItems(cfg.selectedEntities, entityById),
+				selectedEntitiesScroll);
+	}
+
+	/** Materialize the selection-set into Items (preserve insertion order is fine
+	 *  since the set is a HashSet — we sort by id for stable display). */
+	private List<Item> toItems(Set<String> ids, Map<String, Item> registry) {
+		List<Item> items = new ArrayList<>(ids.size());
+		for (String id : ids) {
+			Item it = registry.get(id);
+			items.add(it != null ? it : new Item(id, ""));
+		}
+		items.sort(Comparator.comparing(Item::id));
+		return items;
+	}
+
+	private void drawSelectedSection(GuiGraphics g, int mx, int my,
+									 String header, int top, int bottom, int headerH,
+									 List<Item> items, int scroll) {
+		int x0 = panelX + 4;
+		int x1 = panelX + W - 4;
+		// Header
+		g.fill(x0, top, x1, top + headerH, 0xFF202030);
+		g.drawString(this.font, header, x0 + 4, top + 2, TEXT_PRIMARY, false);
+
+		// List area
+		int listTop = top + headerH + 1;
+		int listBottom = bottom;
+		g.fill(x0, listTop, x1, listBottom, SECTION_BG);
+
+		int rowsVisible = Math.max(1, (listBottom - listTop) / ROW_H);
+		int total = items.size();
+		int maxScroll = Math.max(0, total - rowsVisible);
+		if (scroll > maxScroll) scroll = maxScroll;
+		if (scroll < 0) scroll = 0;
+
+		g.enableScissor(x0, listTop, x1, listBottom);
+		for (int i = 0; i < rowsVisible && (i + scroll) < total; i++) {
+			Item item = items.get(i + scroll);
+			int ry = listTop + i * ROW_H;
+			boolean rowHover = inside(mx, my, x0, ry, x1 - x0, ROW_H);
+			if (rowHover) g.fill(x0, ry, x1, ry + ROW_H, 0xFF242430);
+
+			// "X" remove button on the left
+			boolean xHover = inside(mx, my, x0 + 4, ry + 2, 10, 10);
+			int xBg = xHover ? X_BTN_HOVER : X_BTN;
+			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, xBg);
+			int xw = this.font.width("x");
+			g.drawString(this.font, "x", x0 + 4 + (10 - xw) / 2, ry + 3, TEXT_PRIMARY, false);
+
+			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
+			int maxW = x1 - (x0 + 18) - 4;
+			while (this.font.width(label) > maxW && label.length() > 4) {
+				label = label.substring(0, label.length() - 2);
+			}
+			g.drawString(this.font, label, x0 + 18, ry + 3, TEXT_PRIMARY, false);
+		}
+		g.disableScissor();
+
+		if (maxScroll > 0) {
+			int sbX = x1 - 3;
+			int sbH = (listBottom - listTop);
+			g.fill(sbX, listTop, sbX + 3, listBottom, 0xFF202028);
+			int thumbH = Math.max(10, sbH * rowsVisible / total);
+			int thumbY = listTop + (sbH - thumbH) * scroll / maxScroll;
+			g.fill(sbX, thumbY, sbX + 3, thumbY + thumbH, 0xFF6080C0);
+		}
+
+		if (total == 0) {
+			g.drawString(this.font, "<empty>", x0 + 6, listTop + 4, TEXT_SECONDARY, false);
+		}
+
+		// Persist clamped scroll back to the appropriate field.
+		if (header.startsWith("BLOCKS")) selectedBlocksScroll = scroll;
+		else selectedEntitiesScroll = scroll;
 	}
 
 	@Override
@@ -410,95 +490,139 @@ public class SearchScreen extends Screen {
 		}
 
 		if (tab == Tab.SETTINGS) {
-			SearchConfig cfg = ConfigManager.get();
-			int cx = panelX + 12;
-			int cy = panelY + TITLE_H + TAB_H + 6;
-			int row = SETTINGS_ROW_H;
-			if (inside((int) mx, (int) my, cx, cy + row * 0, W - 24, 14)) {
-				cfg.enabled = !cfg.enabled;
-				ConfigManager.save();
-				return true;
-			}
-			if (inside((int) mx, (int) my, cx, cy + row * 1, W - 24, 14)) {
-				cfg.tracers = !cfg.tracers;
-				ConfigManager.save();
-				return true;
-			}
-			if (inside((int) mx, (int) my, cx, cy + row * 2, W - 24, 14)) {
-				cfg.boxes = !cfg.boxes;
-				ConfigManager.save();
-				return true;
-			}
-			if (inside((int) mx, (int) my, cx, cy + row * 3, W - 24, 14)) {
-				cfg.xray = !cfg.xray;
-				ConfigManager.save();
-				return true;
-			}
-			if (inside((int) mx, (int) my, cx, cy + row * 4, W - 24, 14)) {
-				cfg.singleMode = !cfg.singleMode;
-				ConfigManager.save();
-				return true;
-			}
-			if (inside((int) mx, (int) my, cx, cy + row * 5, W - 24, 14)) {
-				cfg.autoMine = !cfg.autoMine;
-				ConfigManager.save();
-				return true;
-			}
-			// Unlimited button
-			int ubx = panelX + 12;
-			int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
-			int ubw = (W - 24);
-			int ubh = 16;
-			if (inside((int) mx, (int) my, ubx, uby, ubw, ubh)) {
-				cfg.limit = (cfg.limit < 0) ? 64 : -1;
-				if (cfg.limit > 0) limitSlider.setFromValue(cfg.limit);
-				ConfigManager.save();
-				return true;
-			}
-			// Scan radius row at hy line (clickable +/- region)
-			int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
-			if (inside((int) mx, (int) my, cx, hy, W - 24, 10)) {
-				// Cycle: 4 -> 6 -> 8 -> 10 -> 12 -> 16 -> 4
-				int[] cycle = {4, 6, 8, 10, 12, 16};
-				int cur = cfg.scanRadius;
-				int idx = 0;
-				for (int i = 0; i < cycle.length; i++) {
-					if (cycle[i] == cur) { idx = i; break; }
+			return handleSettingsClick((int) mx, (int) my);
+		}
+		if (tab == Tab.SELECTED) {
+			return handleSelectedClick((int) mx, (int) my);
+		}
+
+		// BLOCKS / ENTITIES list click
+		int x0 = panelX + 4;
+		int y0 = panelY + TITLE_H + TAB_H + 22;
+		int x1 = panelX + W - 4;
+		int y1 = panelY + H - 4;
+		if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
+			int rowsVisible = (y1 - y0) / ROW_H;
+			int row = (int) ((my - y0) / ROW_H);
+			int idx = row + listScroll;
+			if (row >= 0 && row < rowsVisible && idx >= 0 && idx < filtered.size()) {
+				Item item = filtered.get(idx);
+				Set<String> sel = activeSelection();
+				if (sel != null) {
+					if (sel.contains(item.id())) sel.remove(item.id());
+					else sel.add(item.id());
+					ConfigManager.save();
 				}
-				cfg.scanRadius = cycle[(idx + 1) % cycle.length];
-				ConfigManager.save();
 				return true;
-			}
-		} else {
-			// List click
-			int x0 = panelX + 4;
-			int y0 = panelY + TITLE_H + TAB_H + 22;
-			int x1 = panelX + W - 4;
-			int y1 = panelY + H - 4;
-			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
-				int rowsVisible = (y1 - y0) / ROW_H;
-				int row = (int) ((my - y0) / ROW_H);
-				int idx = row + listScroll;
-				if (row >= 0 && row < rowsVisible && idx >= 0 && idx < filtered.size()) {
-					Item item = filtered.get(idx);
-					if (tab == Tab.SINGLE) {
-						SearchConfig cfg = ConfigManager.get();
-						cfg.singleBlock = item.id();
-						ConfigManager.save();
-					} else {
-						Set<String> sel = activeSelection();
-						if (sel != null) {
-							if (sel.contains(item.id())) sel.remove(item.id());
-							else sel.add(item.id());
-							ConfigManager.save();
-						}
-					}
-					return true;
-				}
 			}
 		}
 
 		return super.mouseClicked(ev, dblClick);
+	}
+
+	private boolean handleSettingsClick(int mx, int my) {
+		SearchConfig cfg = ConfigManager.get();
+		int cx = panelX + 12;
+		int cy = panelY + TITLE_H + TAB_H + 6;
+		int row = SETTINGS_ROW_H;
+		if (inside(mx, my, cx, cy + row * 0, W - 24, 14)) {
+			cfg.enabled = !cfg.enabled;
+			ConfigManager.save();
+			return true;
+		}
+		if (inside(mx, my, cx, cy + row * 1, W - 24, 14)) {
+			cfg.tracers = !cfg.tracers;
+			ConfigManager.save();
+			return true;
+		}
+		if (inside(mx, my, cx, cy + row * 2, W - 24, 14)) {
+			cfg.boxes = !cfg.boxes;
+			ConfigManager.save();
+			return true;
+		}
+		if (inside(mx, my, cx, cy + row * 3, W - 24, 14)) {
+			cfg.xray = !cfg.xray;
+			ConfigManager.save();
+			return true;
+		}
+		if (inside(mx, my, cx, cy + row * 4, W - 24, 14)) {
+			cfg.autoMine = !cfg.autoMine;
+			ConfigManager.save();
+			return true;
+		}
+		int ubx = panelX + 12;
+		int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
+		int ubw = (W - 24);
+		int ubh = 16;
+		if (inside(mx, my, ubx, uby, ubw, ubh)) {
+			cfg.limit = (cfg.limit < 0) ? 64 : -1;
+			if (cfg.limit > 0) limitSlider.setFromValue(cfg.limit);
+			ConfigManager.save();
+			return true;
+		}
+		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
+		if (inside(mx, my, cx, hy, W - 24, 10)) {
+			int[] cycle = {4, 6, 8, 10, 12, 16};
+			int cur = cfg.scanRadius;
+			int idx = 0;
+			for (int i = 0; i < cycle.length; i++) {
+				if (cycle[i] == cur) { idx = i; break; }
+			}
+			cfg.scanRadius = cycle[(idx + 1) % cycle.length];
+			ConfigManager.save();
+			return true;
+		}
+		return false;
+	}
+
+	/** Click handling for SELECTED tab. Anywhere on a row removes the item from
+	 *  the selection — the prominent "x" button on the left is mostly a visual
+	 *  affordance. */
+	private boolean handleSelectedClick(int mx, int my) {
+		SearchConfig cfg = ConfigManager.get();
+		int contentTop = panelY + TITLE_H + TAB_H + 4;
+		int contentBottom = panelY + H - 4;
+		int contentHeight = contentBottom - contentTop;
+		int headerH = 12;
+		int halfH = contentHeight / 2;
+
+		int bTop = contentTop;
+		int bBottom = contentTop + halfH - 2;
+		int eTop = bBottom + 4;
+		int eBottom = contentBottom;
+
+		List<Item> blocks = toItems(cfg.selectedBlocks, blockById);
+		List<Item> entities = toItems(cfg.selectedEntities, entityById);
+
+		if (clickSelectedSection(mx, my, bTop, bBottom, headerH, blocks,
+				selectedBlocksScroll, cfg.selectedBlocks)) {
+			ConfigManager.save();
+			return true;
+		}
+		if (clickSelectedSection(mx, my, eTop, eBottom, headerH, entities,
+				selectedEntitiesScroll, cfg.selectedEntities)) {
+			ConfigManager.save();
+			return true;
+		}
+		return false;
+	}
+
+	private boolean clickSelectedSection(int mx, int my, int top, int bottom, int headerH,
+										 List<Item> items, int scroll, Set<String> target) {
+		int x0 = panelX + 4;
+		int x1 = panelX + W - 4;
+		int listTop = top + headerH + 1;
+		int listBottom = bottom;
+		if (mx < x0 || mx >= x1 || my < listTop || my >= listBottom) return false;
+
+		int rowsVisible = Math.max(1, (listBottom - listTop) / ROW_H);
+		int row = (my - listTop) / ROW_H;
+		int idx = row + scroll;
+		if (row < 0 || row >= rowsVisible) return false;
+		if (idx < 0 || idx >= items.size()) return false;
+		Item item = items.get(idx);
+		target.remove(item.id());
+		return true;
 	}
 
 	@Override
@@ -526,20 +650,47 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public boolean mouseScrolled(double mx, double my, double sx, double sy) {
-		if (tab != Tab.SETTINGS) {
+		if (tab == Tab.BLOCKS || tab == Tab.ENTITIES) {
 			int x0 = panelX + 4;
 			int y0 = panelY + TITLE_H + TAB_H + 22;
 			int x1 = panelX + W - 4;
 			int y1 = panelY + H - 4;
 			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
 				listScroll -= (int) Math.signum(sy) * 3;
-				// Clamp so listScroll never goes negative or past the end.
-				// renderList() re-clamps as a fallback, but doing it here keeps
-				// the field honest for any code that reads it between frames.
 				int rowsVisible = (y1 - y0) / ROW_H;
 				int maxScroll = Math.max(0, filtered.size() - rowsVisible);
 				if (listScroll < 0) listScroll = 0;
 				if (listScroll > maxScroll) listScroll = maxScroll;
+				return true;
+			}
+		} else if (tab == Tab.SELECTED) {
+			SearchConfig cfg = ConfigManager.get();
+			int contentTop = panelY + TITLE_H + TAB_H + 4;
+			int contentBottom = panelY + H - 4;
+			int contentHeight = contentBottom - contentTop;
+			int headerH = 12;
+			int halfH = contentHeight / 2;
+			int bTop = contentTop;
+			int bBottom = contentTop + halfH - 2;
+			int eTop = bBottom + 4;
+			int eBottom = contentBottom;
+			int x0 = panelX + 4;
+			int x1 = panelX + W - 4;
+
+			if (mx >= x0 && mx < x1 && my >= bTop + headerH + 1 && my < bBottom) {
+				int rowsVisible = Math.max(1, (bBottom - bTop - headerH - 1) / ROW_H);
+				int maxScroll = Math.max(0, cfg.selectedBlocks.size() - rowsVisible);
+				selectedBlocksScroll -= (int) Math.signum(sy) * 3;
+				if (selectedBlocksScroll < 0) selectedBlocksScroll = 0;
+				if (selectedBlocksScroll > maxScroll) selectedBlocksScroll = maxScroll;
+				return true;
+			}
+			if (mx >= x0 && mx < x1 && my >= eTop + headerH + 1 && my < eBottom) {
+				int rowsVisible = Math.max(1, (eBottom - eTop - headerH - 1) / ROW_H);
+				int maxScroll = Math.max(0, cfg.selectedEntities.size() - rowsVisible);
+				selectedEntitiesScroll -= (int) Math.signum(sy) * 3;
+				if (selectedEntitiesScroll < 0) selectedEntitiesScroll = 0;
+				if (selectedEntitiesScroll > maxScroll) selectedEntitiesScroll = maxScroll;
 				return true;
 			}
 		}
@@ -548,7 +699,6 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent ev) {
-		// Close on Escape handled by super
 		return super.keyPressed(ev);
 	}
 
@@ -595,7 +745,7 @@ public class SearchScreen extends Screen {
 		@Override
 		protected void applyValue() {
 			SearchConfig cfg = ConfigManager.get();
-			if (cfg.limit < 0) return; // Don't override unlimited via slider drag
+			if (cfg.limit < 0) return;
 			cfg.limit = fromSlider(this.value);
 			ConfigManager.save();
 		}

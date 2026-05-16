@@ -25,15 +25,6 @@ public class SearchConfig {
 	/** Chunk scan radius (capped by render distance and MAX_BLOCK_SCAN_RADIUS). */
 	public int scanRadius = 8;
 
-	/**
-	 * "1 block" mode — when {@code true}, ignores {@link #selectedBlocks} and instead
-	 * scans only for {@link #singleBlock}, highlighting only the single closest match.
-	 * Entity scanning is unaffected. Mutually exclusive with the regular multi-block list.
-	 */
-	public boolean singleMode = false;
-	/** Block id used when {@link #singleMode} is true (e.g. {@code "minecraft:diamond_ore"}). */
-	public String singleBlock = "minecraft:diamond_ore";
-
 	/** GUI window position (persisted between sessions). */
 	public int guiX = 40;
 	public int guiY = 40;
@@ -54,16 +45,24 @@ public class SearchConfig {
 	 * If true, the autominer adds easing + per-tick micro-jitter on yaw/pitch and short
 	 * randomized pauses before starting/finishing a block — looks closer to a human.
 	 * If false, rotates strictly with no jitter, with the speed cap still applied.
+	 * <p>Off by default: the per-tick jitter is the main cause of "camera shaking"
+	 * during AFK mining. Enable manually if you want the human-paced micro-movements
+	 * for anti-detection.
 	 */
-	public boolean autoMineHumanize = true;
+	public boolean autoMineHumanize = false;
 	/**
 	 * Max yaw delta (degrees) the autominer is allowed to apply per client tick.
 	 * Capped to keep rotation human-paced. Pitch uses {@code yawSpeed * 0.7}.
+	 * <p>12°/tick = 240°/sec at 20 tps — fast but smooth, no visible snapping.
 	 */
-	public float autoMineYawSpeed = 8.0f;
+	public float autoMineYawSpeed = 12.0f;
 	/** Switch to next pickaxe in the hotbar when the current main-hand item is not a pickaxe. */
 	public boolean autoMineAutoSwapPick = true;
-	/** Reach (in blocks, center-to-block-center) at which the autominer stops walking and starts mining. */
+	/**
+	 * Reach (in blocks, center-to-block-center) at which the autominer stops walking and
+	 * starts mining. Kept under vanilla survival reach (4.5) so we never trip server-side
+	 * reach checks.
+	 */
 	public float autoMineReach = 4.5f;
 	/**
 	 * If true, the autominer pauses mining and fights back when a hostile mob gets
@@ -87,6 +86,39 @@ public class SearchConfig {
 	public boolean autoMineTunnel = true;
 	/** Max vertical depth (blocks below feet) the staircase descent is willing to dig. Safety guard. */
 	public int autoMineMaxDescent = 64;
+	/**
+	 * Radius (blocks) around each candidate ore in which lava is treated as a deal-breaker.
+	 * The autominer checks the 6 cardinal directions (up/down/N/S/E/W) up to this many
+	 * blocks; if any of those positions contains lava, the candidate is skipped and the
+	 * autominer moves on to the next-nearest ore. {@code 0} disables the check.
+	 */
+	public int autoMineLavaCheckRadius = 4;
+	/**
+	 * If true, swing the main-hand item while mining (pickaxe animation). Purely visual —
+	 * the breaking progress is driven by {@code continueDestroyBlock} either way, but
+	 * vanilla normally swings the hand for the player; without this the pickaxe looks
+	 * frozen mid-air.
+	 */
+	public boolean autoMineSwingAnimation = true;
+	/**
+	 * Max number of nodes the breadth-first reachability search expands per planning
+	 * pass. Used by the autominer to decide whether the target is reachable via an
+	 * existing passage (cheap walk) or whether we need to tunnel (expensive mine).
+	 * Higher = smarter pathing at intersections, lower = lighter on CPU. 256 is a
+	 * comfortable middle ground for 1.21.10.
+	 */
+	public int autoMinePathSearchNodes = 256;
+	/**
+	 * Ticks a target stays "cooled down" after we gave up trying to mine it (e.g. it's
+	 * surrounded by lava, or we couldn't make progress for too long). Stops the
+	 * autominer from immediately re-acquiring the same problematic ore on the next tick.
+	 */
+	public int autoMineTargetCooldownTicks = 240;
+	/**
+	 * Max ticks the autominer is willing to spend on a single target before giving up
+	 * and blacklisting it. Tuned for one full Y descent (~12s at 20 tps).
+	 */
+	public int autoMineTargetMaxTicks = 240;
 
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();
