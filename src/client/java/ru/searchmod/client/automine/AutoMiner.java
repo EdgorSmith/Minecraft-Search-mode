@@ -126,6 +126,36 @@ public final class AutoMiner {
 	private static int hazardChatCooldown = 0;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
+
+	/* ===== per-tick caches ===== */
+	/** TTL (ticks) for the lava-near-active-target check. Worlds don't fill with lava that fast. */
+	private static final int LAVA_CACHE_TTL_TICKS = 40;
+	/** TTL (ticks) for the BFS reachability cache while the player stays in the same block. */
+	private static final int BFS_CACHE_TTL_TICKS = 5;
+	/** Run {@link #expireBlacklist()} only every Nth tick — the map is tiny and stale entries are harmless. */
+	private static final int BLACKLIST_SWEEP_PERIOD_TICKS = 20;
+	/** Re-verify {@link #isStillSelected} on the active target every Nth tick — block IDs don't change fast. */
+	private static final int STILL_SELECTED_RECHECK_PERIOD_TICKS = 10;
+
+	/** Last lava-near result for {@link #activeOreTarget} (true=hazard). */
+	private static boolean lavaCacheValue = false;
+	/** Position the lava-cache was computed against; null = invalid. */
+	private static BlockPos lavaCachePos = null;
+	/** Tick at which {@link #lavaCacheValue} was computed. */
+	private static int lavaCacheTick = -1000;
+
+	/** Cached BFS first-step direction; null means "no path found". */
+	private static Direction bfsCacheDir = null;
+	/** Player block-pos when the BFS was computed; null = invalid. */
+	private static BlockPos bfsCachePlayerPos = null;
+	/** Target block-pos when the BFS was computed; null = invalid. */
+	private static BlockPos bfsCacheTarget = null;
+	/** Tick at which the BFS was computed. */
+	private static int bfsCacheTick = -1000;
+	/** Last tick {@link #isStillSelected} was actually run on the active target. */
+	private static int stillSelectedLastTick = -1000;
+	/** Cached result of the last {@link #isStillSelected} call for the active target. */
+	private static boolean stillSelectedCachedValue = true;
 	/**
 	 * Synthetic input the AutoMiner wants applied next time {@code KeyboardInput.tick()}
 	 * runs. Written here at END_CLIENT_TICK, consumed by
@@ -193,7 +223,10 @@ public final class AutoMiner {
 		if (noPickChatCooldown > 0) noPickChatCooldown--;
 		if (hazardChatCooldown > 0) hazardChatCooldown--;
 
-		expireBlacklist();
+		// Sweep the cooldown map only every BLACKLIST_SWEEP_PERIOD_TICKS — entries
+		// being a few ticks late to expire is fine, doing a HashMap walk every tick
+		// is not.
+		if ((tickCounter % BLACKLIST_SWEEP_PERIOD_TICKS) == 0) expireBlacklist();
 
 		// Self-defense — if a hostile mob is close, drop everything and fight first.
 		if (cfg.autoMineFight) {
@@ -274,15 +307,19 @@ public final class AutoMiner {
 		if (preferred != null) {
 			// Stick with the current target while it's still in the scan result,
 			// not blacklisted, and still safe — avoids flapping every scan tick.
+			// Costly checks are cached: O(1) set lookup for membership, TTL caches
+			// for lava / still-selected so we don't re-do them every single tick.
 			if (!isBlacklisted(preferred) && stillInResult(result, preferred)
-					&& !hasLavaNearby(level, preferred, cfg.autoMineLavaCheckRadius)
-					&& isStillSelected(level, preferred, cfg)) {
+					&& !hasLavaNearbyCached(level, preferred, cfg.autoMineLavaCheckRadius)
+					&& isStillSelectedCached(level, preferred, cfg)) {
 				return preferred;
 			}
 		}
 
 		// Pick first candidate that passes filters. The scan list is already sorted
 		// nearest-first so the first surviving entry is the best by Euclidean distance.
+		// Lava check is fresh here (not cached) because we want correct answers when
+		// scanning fresh candidates — the cache only short-circuits the active target.
 		for (ScanResult.BlockTarget bt : result.blocks) {
 			BlockPos p = bt.pos();
 			if (isBlacklisted(p)) continue;
@@ -292,8 +329,11 @@ public final class AutoMiner {
 		return null;
 	}
 
-	/** True if {@code pos} is one of the targets in the scan result. */
+	/** True if {@code pos} is one of the targets in the scan result.
+	 *  Uses the precomputed position set for O(1) lookup; falls back to a linear
+	 *  scan only if the set wasn't populated (defensive). */
 	private static boolean stillInResult(ScanResult result, BlockPos pos) {
+		if (result.blockPositions != null) return result.blockPositions.contains(pos);
 		for (ScanResult.BlockTarget bt : result.blocks) {
 			if (bt.pos().equals(pos)) return true;
 		}
@@ -310,6 +350,19 @@ public final class AutoMiner {
 		} catch (Throwable t) {
 			return false;
 		}
+	}
+
+	/** {@link #isStillSelected} but throttled — recomputes at most every
+	 *  {@link #STILL_SELECTED_RECHECK_PERIOD_TICKS} ticks per active target. The
+	 *  block at a given pos doesn't usually change identity mid-mining; if it does
+	 *  (someone replaced the ore), we'll catch it within a few ticks. */
+	private static boolean isStillSelectedCached(ClientLevel level, BlockPos pos, SearchConfig cfg) {
+		if (tickCounter - stillSelectedLastTick < STILL_SELECTED_RECHECK_PERIOD_TICKS) {
+			return stillSelectedCachedValue;
+		}
+		stillSelectedCachedValue = isStillSelected(level, pos, cfg);
+		stillSelectedLastTick = tickCounter;
+		return stillSelectedCachedValue;
 	}
 
 	/**
@@ -340,6 +393,21 @@ public final class AutoMiner {
 			return true;
 		}
 		return false;
+	}
+
+	/** {@link #hasLavaNearby} but cached per-target. The world doesn't fill with
+	 *  lava every tick, so checking 6 directions × radius blocks every single tick
+	 *  is wasted work — TTL the result for {@link #LAVA_CACHE_TTL_TICKS}. */
+	private static boolean hasLavaNearbyCached(ClientLevel level, BlockPos pos, int radius) {
+		if (radius <= 0) return false;
+		if (lavaCachePos != null && lavaCachePos.equals(pos)
+				&& tickCounter - lavaCacheTick < LAVA_CACHE_TTL_TICKS) {
+			return lavaCacheValue;
+		}
+		lavaCacheValue = hasLavaNearby(level, pos, radius);
+		lavaCachePos = pos;
+		lavaCacheTick = tickCounter;
+		return lavaCacheValue;
 	}
 
 	/* ===== active-target bookkeeping ===== */
@@ -453,9 +521,31 @@ public final class AutoMiner {
 		// to within reach of the target, don't break anything; let the walker take it.
 		// This is what prevents "carve through a wall at the intersection of two
 		// tunnels" behavior.
+		//
+		// BFS is the single most expensive thing in the autominer (up to 256 nodes ×
+		// 3 getBlockState calls per node). Cache by (playerBlockPos, target): while
+		// the player stays in the same block AND the target is unchanged, re-running
+		// the search just produces the same answer. Re-run on block change or after
+		// BFS_CACHE_TTL_TICKS regardless so we don't get stuck with a stale "no path"
+		// when the world changes.
 		if (cfg.autoMinePathSearchNodes > 0) {
-			Direction walkDir = bfsTowardTarget(level, player, target,
-					cfg.autoMinePathSearchNodes, cfg.autoMineReach);
+			BlockPos playerBlock = player.blockPosition();
+			boolean cacheHit = bfsCachePlayerPos != null
+					&& bfsCacheTarget != null
+					&& bfsCachePlayerPos.equals(playerBlock)
+					&& bfsCacheTarget.equals(target)
+					&& tickCounter - bfsCacheTick < BFS_CACHE_TTL_TICKS;
+			Direction walkDir;
+			if (cacheHit) {
+				walkDir = bfsCacheDir;
+			} else {
+				walkDir = bfsTowardTarget(level, player, target,
+						cfg.autoMinePathSearchNodes, cfg.autoMineReach);
+				bfsCacheDir = walkDir;
+				bfsCachePlayerPos = playerBlock.immutable();
+				bfsCacheTarget = target;
+				bfsCacheTick = tickCounter;
+			}
 			if (walkDir != null) {
 				return null;
 			}
