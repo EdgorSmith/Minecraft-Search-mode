@@ -533,6 +533,13 @@ public class SearchScreen extends Screen {
 			int y1 = panelY + H - 4;
 			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
 				listScroll -= (int) Math.signum(sy) * 3;
+				// Clamp so listScroll never goes negative or past the end.
+				// renderList() re-clamps as a fallback, but doing it here keeps
+				// the field honest for any code that reads it between frames.
+				int rowsVisible = (y1 - y0) / ROW_H;
+				int maxScroll = Math.max(0, filtered.size() - rowsVisible);
+				if (listScroll < 0) listScroll = 0;
+				if (listScroll > maxScroll) listScroll = maxScroll;
 				return true;
 			}
 		}

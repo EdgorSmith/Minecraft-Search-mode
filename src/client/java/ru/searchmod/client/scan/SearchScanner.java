@@ -78,7 +78,12 @@ public final class SearchScanner {
 	public static void onClientTick(Minecraft mc) {
 		tickCounter++;
 		SearchConfig cfg = ConfigManager.get();
-		if (!cfg.enabled) {
+		// AutoMiner reads getResult() each tick to find the nearest ore to walk to,
+		// so the scan loop must also run while the user has only AutoMiner active —
+		// otherwise the miner sees an empty list and idles forever despite ores being
+		// in range.
+		boolean wantScan = cfg.enabled || cfg.autoMine;
+		if (!wantScan) {
 			if (!latestResult.blocks.isEmpty() || !latestResult.entities.isEmpty()) {
 				latestResult = ScanResult.empty();
 			}

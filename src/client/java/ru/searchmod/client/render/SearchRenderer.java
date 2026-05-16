@@ -36,10 +36,29 @@ public final class SearchRenderer {
 	 *  gets clipped before it even reaches the pixel shader and the tracer is invisible. */
 	private static final double TRACER_START_OFFSET = 0.2;
 
+	/** Cosine of the half-angle of the FOV cone we keep targets inside. 75° half-angle
+	 *  (= 150° total cone) is wider than any sane vertical + aspect-corrected MC FOV plus
+	 *  a comfortable margin, so this never culls anything actually on screen — it only
+	 *  drops targets sitting clearly off to the side / behind. Each culled box saves the
+	 *  24-vertex line submission inside {@code ShapeRenderer.renderLineBox} which is the
+	 *  dominant per-target render cost. */
+	private static final float COS_HALF_FOV = 0.259f; // ≈ cos(75°)
+	private static final float COS_HALF_FOV_SQ = COS_HALF_FOV * COS_HALF_FOV;
+
+	/** Run the per-target freshness probe (live {@code getBlockState} lookup) only on
+	 *  every N-th frame for any given target, staggered so on average ~1/N targets are
+	 *  probed per frame. The scanner already rebuilds every ~1s, so a mined block goes
+	 *  stale within at most {@code FRESHNESS_PERIOD}/fps + 1s anyway. */
+	private static final int FRESHNESS_PERIOD = 4;
+
 	/** Re-used per frame to avoid allocating Vector3f / Quaternionf on the hot path.
 	 *  Render is only ever called on the main render thread, so a single static
 	 *  instance is fine here. */
 	private static final Vector3f FORWARD_SCRATCH = new Vector3f();
+
+	/** Frame counter used for staggered freshness probes. Only ever touched on the
+	 *  render thread. */
+	private static int frameTick = 0;
 
 	private SearchRenderer() {}
 
@@ -121,6 +140,7 @@ public final class SearchRenderer {
 			float tickDelta = drawTracers
 					? Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(true)
 					: 0f;
+			int freshFrame = frameTick;
 
 			List<ScanResult.BlockTarget> blocks = result.blocks;
 			int nBlocks = blocks.size();
@@ -133,14 +153,26 @@ public final class SearchRenderer {
 				double dxR = cx - ex;
 				double dyR = cy - ey;
 				double dzR = cz - ez;
+				double distSq = dxR * dxR + dyR * dyR + dzR * dzR;
 				// Distance cap first — cheap, kills the targets that scan radius shouldn't have included.
-				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
-				// Behind camera — reuses dxR/dyR/dzR, no extra math.
-				if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
-				// Freshness probe — single getBlockState call covers both "chunk not loaded"
-				// (returns air) and "block mined / replaced". A separate hasChunkAt would
-				// just be a redundant second chunk lookup.
-				if (clientLevel != null) {
+				if (distSq > renderDistSq) continue;
+				if (haveForward) {
+					double dot = fwdX * dxR + fwdY * dyR + fwdZ * dzR;
+					// Behind camera (with grace) — cheapest reject.
+					if (dot < -BEHIND_MARGIN) continue;
+					// FOV-cone cull: drop targets outside a 75° half-angle cone around
+					// the forward axis. We never apply this when the target is closer
+					// than ~2.25 blocks (distSq < 5) because at point-blank range the
+					// camera is essentially inside the box and the cone test is
+					// numerically unreliable.
+					if (dot > 0 && distSq > 5.0 && dot * dot < COS_HALF_FOV_SQ * distSq) continue;
+				}
+				// Freshness probe: live getBlockState catches both "chunk not loaded"
+				// (returns air) and "block mined / replaced". Stagger across
+				// FRESHNESS_PERIOD frames so each frame only probes ~1/N of the list —
+				// the scanner rebuilds every ~1s anyway, so worst-case latency for a
+				// freshly mined ore to disappear is ~N frames + 1s, which is invisible.
+				if (clientLevel != null && ((i + freshFrame) & (FRESHNESS_PERIOD - 1)) == 0) {
 					BlockState live = clientLevel.getBlockState(pos);
 					if (live.getBlock() != bt.block()) continue;
 				}
@@ -167,8 +199,13 @@ public final class SearchRenderer {
 				double dxR = ecX - ex;
 				double dyR = ecY - ey;
 				double dzR = ecZ - ez;
-				if (dxR * dxR + dyR * dyR + dzR * dzR > renderDistSq) continue;
-				if (haveForward && fwdX * dxR + fwdY * dyR + fwdZ * dzR < -BEHIND_MARGIN) continue;
+				double distSq = dxR * dxR + dyR * dyR + dzR * dzR;
+				if (distSq > renderDistSq) continue;
+				if (haveForward) {
+					double dot = fwdX * dxR + fwdY * dyR + fwdZ * dzR;
+					if (dot < -BEHIND_MARGIN) continue;
+					if (dot > 0 && distSq > 5.0 && dot * dot < COS_HALF_FOV_SQ * distSq) continue;
+				}
 				if (drawBoxes) {
 					ShapeRenderer.renderLineBox(ps.last(), lineConsumer, entBox,
 							et.r(), et.g(), et.b(), 1.0f);
@@ -181,6 +218,7 @@ public final class SearchRenderer {
 							et.r(), et.g(), et.b(), 1.0f);
 				}
 			}
+			frameTick++;
 		}
 
 		ps.popPose();

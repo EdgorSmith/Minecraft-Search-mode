@@ -8,6 +8,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
@@ -274,11 +275,11 @@ public final class AutoMiner {
 
 		// Head first so we can stand up without bonking after the step.
 		BlockState headSt = level.getBlockState(forwardHead);
-		if (isObstacle(headSt) && canMine(headSt, level, forwardHead)) {
+		if (isObstacle(headSt, level, forwardHead) && canMine(headSt, level, forwardHead)) {
 			return forwardHead;
 		}
 		BlockState feetSt = level.getBlockState(forwardFeet);
-		if (isObstacle(feetSt) && canMine(feetSt, level, forwardFeet)) {
+		if (isObstacle(feetSt, level, forwardFeet) && canMine(feetSt, level, forwardFeet)) {
 			return forwardFeet;
 		}
 
@@ -290,7 +291,7 @@ public final class AutoMiner {
 			if (dy <= -2 && dy >= -Math.abs(cfg.autoMineMaxDescent)) {
 				BlockPos belowFwd = forwardFeet.below();
 				BlockState belowSt = level.getBlockState(belowFwd);
-				if (isObstacle(belowSt) && canMine(belowSt, level, belowFwd)) {
+				if (isObstacle(belowSt, level, belowFwd) && canMine(belowSt, level, belowFwd)) {
 					return belowFwd;
 				}
 			}
@@ -301,12 +302,17 @@ public final class AutoMiner {
 	}
 
 	/** True if a block state is something we'd want to break before stepping into it
-	 *  (solid collision, not air/replaceable/fluid-only). */
-	private static boolean isObstacle(BlockState st) {
+	 *  (solid collision, not air/replaceable/fluid-only). Passes level+pos so
+	 *  position-aware shapes (fences/stairs/iron-bar connections) don't NPE. */
+	private static boolean isObstacle(BlockState st, ClientLevel level, BlockPos pos) {
 		if (st.isAir()) return false;
 		if (st.canBeReplaced()) return false; // tall grass etc. — walk through it
-		// If it has no collision and isn't a "real" solid block, skip mining it.
-		return !st.getCollisionShape(null, null).isEmpty() || st.isSolid();
+		try {
+			if (!st.getCollisionShape(level, pos).isEmpty()) return true;
+		} catch (Throwable t) {
+			// Some shapes still NPE despite level+pos in edge cases — fall through.
+		}
+		return st.isSolid();
 	}
 
 	/** True if the player can actually break this block (not bedrock / barrier / etc.). */
@@ -606,7 +612,7 @@ public final class AutoMiner {
 			}
 		}
 		if (bestSlot < 0) return false;
-		if (bestSlot != currentSlot) inv.setSelectedSlot(bestSlot);
+		if (bestSlot != currentSlot) selectHotbarSlot(player, bestSlot);
 		return true;
 	}
 
@@ -678,8 +684,28 @@ public final class AutoMiner {
 			}
 		}
 		if (bestSlot < 0) return false;
-		if (bestSlot != currentSlot) inv.setSelectedSlot(bestSlot);
+		if (bestSlot != currentSlot) selectHotbarSlot(player, bestSlot);
 		return true;
+	}
+
+	/**
+	 * Switch hotbar slot AND notify the server. Bare {@code inv.setSelectedSlot()}
+	 * only updates the client field — the server still thinks the player is holding
+	 * the previous item, so {@code startDestroyBlock}/{@code attack} on the server
+	 * side use the wrong tool (slower mining, wrong damage). Vanilla does the same
+	 * pair of calls in {@code Minecraft.handleKeybinds()} when the player presses a
+	 * number key.
+	 */
+	private static void selectHotbarSlot(LocalPlayer player, int slot) {
+		Inventory inv = player.getInventory();
+		inv.setSelectedSlot(slot);
+		try {
+			if (player.connection != null) {
+				player.connection.send(new ServerboundSetCarriedItemPacket(slot));
+			}
+		} catch (Throwable t) {
+			SearchMod.LOGGER.debug("Failed to notify server of hotbar swap", t);
+		}
 	}
 
 	/** Pick the face of the block that's most facing the eye and has air on that side. */
