@@ -119,6 +119,19 @@ public class SearchConfig {
 	 * and blacklisting it. Tuned for one full Y descent (~12s at 20 tps).
 	 */
 	public int autoMineTargetMaxTicks = 240;
+	/**
+	 * If true, after a successful break the autominer briefly walks toward any dropped
+	 * item entities within {@link #autoMinePickupRadius} blocks so they get sucked up
+	 * by the vanilla pickup radius (~1.5 blocks). Resumes mining as soon as no drops
+	 * remain in range. Vanilla-legal: only walks, no item teleportation.
+	 */
+	public boolean autoMinePickupItems = true;
+	/**
+	 * Horizontal radius (blocks) in which the autominer will detour to collect a
+	 * dropped item. Should be larger than vanilla pickup radius so we actually walk
+	 * over to drops that bounced a few blocks away.
+	 */
+	public float autoMinePickupRadius = 6.0f;
 
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();

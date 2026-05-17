@@ -15,6 +15,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
@@ -116,7 +117,7 @@ public final class AutoMiner {
 
 	private static final Random RNG = new Random();
 
-	private enum State { IDLE, MINING, WALKING, COMBAT, NO_PICK, HAZARD }
+	private enum State { IDLE, MINING, WALKING, COMBAT, NO_PICK, HAZARD, PICKUP }
 
 	private static State state = State.IDLE;
 	private static BlockPos miningTarget = null;
@@ -124,6 +125,13 @@ public final class AutoMiner {
 	private static int pauseTicksRemaining = 0;
 	private static int noPickChatCooldown = 0;
 	private static int hazardChatCooldown = 0;
+	/** Tick (exclusive) until which we'll detour to pick up nearby drops. Set after
+	 *  every successful break to {@code tickCounter + PICKUP_WINDOW_TICKS}; while it's
+	 *  in the future and a drop is in {@code autoMinePickupRadius}, we walk toward
+	 *  that drop instead of selecting a new ore. */
+	private static int pickupUntilTick = 0;
+	/** How long after a break we keep trying to collect drops (10s @ 20tps). */
+	private static final int PICKUP_WINDOW_TICKS = 200;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
 
@@ -187,6 +195,12 @@ public final class AutoMiner {
 	 *  this the autominer can flap between two near-equal directions every tick and
 	 *  visually run "back and forth". Reset on target change. */
 	private static Direction lastWalkDir = null;
+	/** Set by {@link #computeMiningStep} when BFS found a walkable air route to the
+	 *  target. {@link #walkTowardTarget} consumes this so the walker actually follows
+	 *  the BFS path instead of using {@link #bestForwardDir} (which only knows
+	 *  "toward target as the crow flies" and would walk straight into a wall when
+	 *  the path bends around). */
+	private static Direction pendingBfsWalkDir = null;
 	/** Cooldown map: target pos → tick at which the cooldown expires. */
 	private static final Map<BlockPos, Integer> blacklist = new HashMap<>();
 	/** Monotonic tick counter — used for the cooldown map. */
@@ -244,6 +258,19 @@ public final class AutoMiner {
 				return;
 			}
 			combatTarget = null;
+		}
+
+		// Auto-pickup window: for PICKUP_WINDOW_TICKS after each successful break,
+		// detour to any drop within autoMinePickupRadius. Mining resumes the moment
+		// no drop is in range or the window expires. Pure walking — vanilla pickup
+		// radius (~1.5 blocks) does the actual collection.
+		if (cfg.autoMinePickupItems && tickCounter < pickupUntilTick) {
+			ItemEntity drop = findNearestDrop(level, player, cfg.autoMinePickupRadius);
+			if (drop != null) {
+				walkTowardEntity(player, level, drop, cfg);
+				state = State.PICKUP;
+				return;
+			}
 		}
 
 		// Pick the best safe target out of the scan results.
@@ -493,11 +520,13 @@ public final class AutoMiner {
 	/**
 	 * Decide which block the player should be breaking this tick. Logic in priority order:
 	 * <ol>
+	 *   <li>If we can reach the target through existing air passages (BFS), don't mine
+	 *       anything — let the walker step that way. Always tried FIRST so we never
+	 *       carve through a wall when an air path exists somewhere else in the world.</li>
 	 *   <li>If the ore target is in reach <em>and</em> a raycast from the eye reaches it
 	 *       without hitting a different block first, mine the ore directly.</li>
-	 *   <li>If the raycast hits a different (breakable) block first, mine that obstacle.</li>
-	 *   <li>If we can reach the target through existing air passages (BFS), don't mine
-	 *       anything — let the walker step that way.</li>
+	 *   <li>If the raycast hits a different (breakable) block first, mine that obstacle —
+	 *       only reached when BFS couldn't find an air path.</li>
 	 *   <li>Stair UP if the target is at least 2 blocks above us: mine the forward
 	 *       head+over-head columns so we can jump up; keep the forward floor as the
 	 *       new step. Walker will jump.</li>
@@ -514,7 +543,49 @@ public final class AutoMiner {
 		double distSq = eye.distanceToSqr(targetCenter);
 		double reach = cfg.autoMineReach;
 
-		// (1) and (2) — target in reach: check if there's a clear line of sight to it.
+		// (1) Existing-passage check — runs FIRST. If there's a walkable route from
+		// where we stand to within reach of the target through existing air, don't
+		// break anything; let the walker step that way. Putting this before the
+		// raycast-obstacle branch is the difference between "always punch through the
+		// nearest wall" and "prefer to walk around when you can". User-visible: stops
+		// the "digs random unnecessary blocks at intersections" behavior.
+		//
+		// BFS is the single most expensive thing in the autominer (up to 256 nodes ×
+		// 3 getBlockState calls per node). Cache by (playerBlockPos, target): while
+		// the player stays in the same block AND the target is unchanged, re-running
+		// the search just produces the same answer. Re-run on block change or after
+		// BFS_CACHE_TTL_TICKS regardless so we don't get stuck with a stale "no path"
+		// when the world changes.
+		Direction bfsDir = null;
+		if (cfg.autoMinePathSearchNodes > 0) {
+			BlockPos playerBlock = player.blockPosition();
+			boolean cacheHit = bfsCachePlayerPos != null
+					&& bfsCacheTarget != null
+					&& bfsCachePlayerPos.equals(playerBlock)
+					&& bfsCacheTarget.equals(target)
+					&& tickCounter - bfsCacheTick < BFS_CACHE_TTL_TICKS;
+			if (cacheHit) {
+				bfsDir = bfsCacheDir;
+			} else {
+				bfsDir = bfsTowardTarget(level, player, target,
+						cfg.autoMinePathSearchNodes, cfg.autoMineReach);
+				bfsCacheDir = bfsDir;
+				bfsCachePlayerPos = playerBlock.immutable();
+				bfsCacheTarget = target;
+				bfsCacheTick = tickCounter;
+			}
+			if (bfsDir != null) {
+				// Air path exists — let the walker follow it. Stash the first step
+				// direction so walkTowardTarget uses it instead of bestForwardDir
+				// (which only knows "toward target" and would walk into a wall).
+				pendingBfsWalkDir = bfsDir;
+				return null;
+			}
+		}
+		pendingBfsWalkDir = null;
+
+		// (2) and (3) — no air path; target in reach: check if there's a clear line
+		// of sight to it.
 		if (distSq <= reach * reach) {
 			BlockHitResult hit;
 			try {
@@ -537,40 +608,6 @@ public final class AutoMiner {
 			}
 			// Unbreakable (bedrock etc.) — fall through to tunnel-step logic which will
 			// usually find a different breakable obstacle adjacent to the player.
-		}
-
-		// (3) Existing-passage check — if there's a walkable route from where we stand
-		// to within reach of the target, don't break anything; let the walker take it.
-		// This is what prevents "carve through a wall at the intersection of two
-		// tunnels" behavior.
-		//
-		// BFS is the single most expensive thing in the autominer (up to 256 nodes ×
-		// 3 getBlockState calls per node). Cache by (playerBlockPos, target): while
-		// the player stays in the same block AND the target is unchanged, re-running
-		// the search just produces the same answer. Re-run on block change or after
-		// BFS_CACHE_TTL_TICKS regardless so we don't get stuck with a stale "no path"
-		// when the world changes.
-		if (cfg.autoMinePathSearchNodes > 0) {
-			BlockPos playerBlock = player.blockPosition();
-			boolean cacheHit = bfsCachePlayerPos != null
-					&& bfsCacheTarget != null
-					&& bfsCachePlayerPos.equals(playerBlock)
-					&& bfsCacheTarget.equals(target)
-					&& tickCounter - bfsCacheTick < BFS_CACHE_TTL_TICKS;
-			Direction walkDir;
-			if (cacheHit) {
-				walkDir = bfsCacheDir;
-			} else {
-				walkDir = bfsTowardTarget(level, player, target,
-						cfg.autoMinePathSearchNodes, cfg.autoMineReach);
-				bfsCacheDir = walkDir;
-				bfsCachePlayerPos = playerBlock.immutable();
-				bfsCacheTarget = target;
-				bfsCacheTick = tickCounter;
-			}
-			if (walkDir != null) {
-				return null;
-			}
 		}
 
 		// Tunnel-step direction toward target.
@@ -848,7 +885,15 @@ public final class AutoMiner {
 	 *  / step). Refuses to walk into lava or off cliffs taller than safeFallBlocks. */
 	private static void walkTowardTarget(LocalPlayer player, ClientLevel level,
 										  BlockPos target, MultiPlayerGameMode gm, SearchConfig cfg) {
-		Direction cardinal = bestForwardDir(level, player, target);
+		// If BFS just found an air route to the target, follow ITS first step —
+		// not "toward target as the crow flies". Without this, a path that bends
+		// around a wall makes the walker walk straight into the wall and either
+		// stall there or start punching through it ("digging random unnecessary
+		// blocks at the corner").
+		Direction cardinal = pendingBfsWalkDir != null
+				? pendingBfsWalkDir
+				: bestForwardDir(level, player, target);
+		lastWalkDir = cardinal;
 		float wantYaw = cardinalYaw(cardinal);
 		applyHumanRotation(player, wantYaw, 0f, cfg);
 
@@ -971,6 +1016,19 @@ public final class AutoMiner {
 				gm.stopDestroyBlock();
 				miningTarget = null;
 			}
+			// If the freshly-air block IS the active ore target, drop it immediately
+			// so selectTarget picks a new one on the next tick instead of looping for
+			// up to 10 ticks while the isStillSelected cache catches up. Without this
+			// the autominer visibly idles for ~0.5s after every successful break.
+			if (activeOreTarget != null && activeOreTarget.equals(pos)) {
+				clearActiveTarget();
+			}
+			// Open the pickup window: for the next PICKUP_WINDOW_TICKS the autominer
+			// will detour to any drop within autoMinePickupRadius before selecting a
+			// new ore. Lets the player actually collect what they just dug.
+			if (cfg.autoMinePickupItems) {
+				pickupUntilTick = tickCounter + PICKUP_WINDOW_TICKS;
+			}
 			if (cfg.autoMineHumanize) {
 				pauseTicksRemaining = RNG.nextInt(HUMANIZE_PAUSE_MAX_TICKS + 1);
 			}
@@ -1027,6 +1085,65 @@ public final class AutoMiner {
 	 * proximity OR explicitly targeting the player via {@link Mob#getTarget()}.
 	 * Returns {@code null} if no threats found within {@code maxRange}.
 	 */
+	/**
+	 * Find the closest dropped {@link ItemEntity} within {@code maxRange} blocks of
+	 * the player. Skips items that are no longer alive (despawned / picked up). Used
+	 * by the auto-pickup detour so we can walk over to the drops the autominer just
+	 * produced. {@code null} = nothing worth detouring for.
+	 */
+	private static ItemEntity findNearestDrop(ClientLevel level, LocalPlayer player, float maxRange) {
+		double maxSq = maxRange * maxRange;
+		ItemEntity best = null;
+		double bestSq = Double.MAX_VALUE;
+		for (Entity e : level.entitiesForRendering()) {
+			if (!(e instanceof ItemEntity it) || !it.isAlive()) continue;
+			double dSq = it.distanceToSqr(player);
+			if (dSq > maxSq) continue;
+			if (dSq < bestSq) {
+				bestSq = dSq;
+				best = it;
+			}
+		}
+		return best;
+	}
+
+	/**
+	 * Walk toward a non-block entity (currently used for dropped items). Picks the
+	 * cardinal closest to the entity, rotates toward it, presses forward. Refuses
+	 * to step into lava / off cliffs the same way {@link #walkTowardTarget} does.
+	 * Doesn't touch mining state — the caller must already have stopped any in-
+	 * progress break.
+	 */
+	private static void walkTowardEntity(LocalPlayer player, ClientLevel level,
+										   Entity drop, SearchConfig cfg) {
+		double dx = drop.getX() - player.getX();
+		double dz = drop.getZ() - player.getZ();
+		Direction cardinal;
+		if (Math.abs(dx) > Math.abs(dz)) {
+			cardinal = dx > 0 ? Direction.EAST : Direction.WEST;
+		} else {
+			cardinal = dz > 0 ? Direction.SOUTH : Direction.NORTH;
+		}
+		float wantYaw = cardinalYaw(cardinal);
+		float wantPitch = pitchTo(player.getEyePosition(), drop.position());
+		applyHumanRotation(player, wantYaw, wantPitch, cfg);
+
+		float yawErr = wrapDeg(wantYaw - player.getYRot());
+		boolean facing = Math.abs(yawErr) <= WALK_AIM_DEG;
+		boolean dangerous = cfg.autoMineAvoidHazards
+				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		boolean blockedFwd = isBlockedAhead(level, player);
+
+		pendingInput = new Input(
+				/* forward */ facing && !dangerous,
+				/* backward */ false,
+				/* left */ false,
+				/* right */ false,
+				/* jump */ facing && blockedFwd && !dangerous,
+				/* shift */ dangerous,
+				/* sprint */ false);
+	}
+
 	private static LivingEntity findThreateningMob(ClientLevel level, LocalPlayer player, float maxRange) {
 		double maxSq = maxRange * maxRange;
 		LivingEntity best = null;
