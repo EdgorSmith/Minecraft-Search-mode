@@ -244,40 +244,13 @@ public final class SearchScanner {
 				a.entity().distanceToSqr(eyeX, eyeY, eyeZ),
 				b.entity().distanceToSqr(eyeX, eyeY, eyeZ)));
 
-		// Combined-distance trim across both lists. Previously this was a proportional
-		// per-kind split, which dropped close-by entities whenever there were a few
-		// thousand selected blocks around. "Nearest of either kind" matches what the
-		// user actually wants out of the limit slider.
-		if (job.limit > 0) {
-			int totalLimit = job.limit;
-			int total = blockHits.size() + entityHits.size();
-			if (total > totalLimit) {
-				List<Double> dists = new ArrayList<>(total);
-				for (ScanResult.BlockTarget b : blockHits) dists.add(distSq(b.pos(), eyeX, eyeY, eyeZ));
-				for (ScanResult.EntityTarget e : entityHits) dists.add(e.entity().distanceToSqr(eyeX, eyeY, eyeZ));
-				dists.sort(Double::compare);
-				// (totalLimit - 1)-th element is the cutoff; everything <= it survives.
-				double cutoff = dists.get(totalLimit - 1);
-				List<ScanResult.BlockTarget> bKept = new ArrayList<>(Math.min(totalLimit, blockHits.size()));
-				for (ScanResult.BlockTarget b : blockHits) {
-					if (distSq(b.pos(), eyeX, eyeY, eyeZ) <= cutoff) bKept.add(b);
-				}
-				List<ScanResult.EntityTarget> eKept = new ArrayList<>(Math.min(totalLimit, entityHits.size()));
-				for (ScanResult.EntityTarget e : entityHits) {
-					if (e.entity().distanceToSqr(eyeX, eyeY, eyeZ) <= cutoff) eKept.add(e);
-				}
-				// Tie at the cutoff distance can push us slightly over totalLimit; trim
-				// blocks first (they're far cheaper to render).
-				while (bKept.size() + eKept.size() > totalLimit && !bKept.isEmpty()) {
-					bKept.remove(bKept.size() - 1);
-				}
-				while (bKept.size() + eKept.size() > totalLimit && !eKept.isEmpty()) {
-					eKept.remove(eKept.size() - 1);
-				}
-				blockHits = bKept;
-				entityHits = eKept;
-			}
-		}
+		// Per-kind cap only. Each list is already bounded to {@code job.limit} by the
+		// nearest-N heaps above; we do NOT do a combined trim afterwards. The combined
+		// trim made the "Limit" slider feel broken when both blocks and entities were
+		// selected: with 50 close-by mobs and a small block budget, mobs ate the entire
+		// shared cap and zero blocks ever got rendered. With independent caps the user
+		// gets "up to N nearest blocks AND up to N nearest entities", which is what
+		// the slider visually suggests.
 
 		return new ScanResult(blockHits, entityHits);
 	}

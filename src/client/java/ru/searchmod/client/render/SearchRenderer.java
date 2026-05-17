@@ -128,9 +128,10 @@ public final class SearchRenderer {
 		// camera itself sits at (camPos - camPos) = (0,0,0). For tracers we offset the
 		// start by TRACER_START_OFFSET along the camera-forward vector so the very first
 		// vertex sits in front of the near clip plane (~0.05) — otherwise the line is
-		// entirely clipped and the user sees no tracer at all.
+		// entirely clipped and the user sees no tracer at all. No Y offset: the start
+		// sits exactly on the camera axis so tracers visually emanate from screen center.
 		double ex = camPos.x + (haveForward ? fwdX * TRACER_START_OFFSET : 0.0);
-		double ey = camPos.y + (haveForward ? fwdY * TRACER_START_OFFSET : 0.0) - 0.1;
+		double ey = camPos.y + (haveForward ? fwdY * TRACER_START_OFFSET : 0.0);
 		double ez = camPos.z + (haveForward ? fwdZ * TRACER_START_OFFSET : 0.0);
 
 		boolean drawBoxes = cfg.boxes;
