@@ -199,6 +199,18 @@ public final class AutoMiner {
 	 *  this the autominer can flap between two near-equal directions every tick and
 	 *  visually run "back and forth". Reset on target change. */
 	private static Direction lastWalkDir = null;
+	/** Tick (exclusive) until which the walker is locked onto {@link #gapJumpLockedDir}
+	 *  after committing to a 1-block-gap jump. Prevents the cardinal from flipping
+	 *  mid-air when the player straddles the gap edge and {@code player.blockPosition()}
+	 *  briefly resolves to the wrong side — that's the "ходит туда сюда" oscillation
+	 *  the user reported after the first round of bug-3 fixes. */
+	private static int gapJumpLockedUntilTick = 0;
+	/** Cardinal direction locked in by the most recent gap-jump commit. Cleared
+	 *  automatically once {@link #gapJumpLockedUntilTick} expires. */
+	private static Direction gapJumpLockedDir = null;
+	/** Window (ticks) the gap-jump lock stays active for. ~1s @ 20tps — long
+	 *  enough to cover the full jump arc plus a couple of landing ticks. */
+	private static final int GAP_JUMP_LOCK_TICKS = 20;
 	/** Set by {@link #computeMiningStep} when BFS found a walkable air route to the
 	 *  target. {@link #walkTowardTarget} consumes this so the walker actually follows
 	 *  the BFS path instead of using {@link #bestForwardDir} (which only knows
@@ -948,14 +960,27 @@ public final class AutoMiner {
 	 *  / step). Refuses to walk into lava or off cliffs taller than safeFallBlocks. */
 	private static void walkTowardTarget(LocalPlayer player, ClientLevel level,
 										  BlockPos target, MultiPlayerGameMode gm, SearchConfig cfg) {
+		// Gap-jump lock: while a recent gap commit is still in flight, force the
+		// walker to keep moving the SAME direction it committed to. Without this
+		// the player's blockPosition() can briefly resolve to the wrong side of the
+		// gap mid-jump, BFS recomputes "go back", cardinal flips, and the bot
+		// visually walks back-and-forth at the edge of the hole. Locking the
+		// cardinal for GAP_JUMP_LOCK_TICKS gives the jump arc time to complete.
+		boolean gapLocked = gapJumpLockedDir != null && tickCounter < gapJumpLockedUntilTick;
+		if (gapJumpLockedDir != null && tickCounter >= gapJumpLockedUntilTick) {
+			gapJumpLockedDir = null;
+		}
+
 		// If BFS just found an air route to the target, follow ITS first step —
 		// not "toward target as the crow flies". Without this, a path that bends
 		// around a wall makes the walker walk straight into the wall and either
 		// stall there or start punching through it ("digging random unnecessary
 		// blocks at the corner").
-		Direction cardinal = pendingBfsWalkDir != null
-				? pendingBfsWalkDir
-				: bestForwardDir(level, player, target);
+		Direction cardinal = gapLocked
+				? gapJumpLockedDir
+				: (pendingBfsWalkDir != null
+						? pendingBfsWalkDir
+						: bestForwardDir(level, player, target));
 		lastWalkDir = cardinal;
 		float wantYaw = cardinalYaw(cardinal);
 		applyHumanRotation(player, wantYaw, 0f, cfg);
@@ -967,21 +992,39 @@ public final class AutoMiner {
 		// a landing spot one block further, jump over it. Bug-3 fix at the walker
 		// level — even when BFS isn't driving (no path computed yet), the manual
 		// walker now clears a 1-wide hole instead of stalling at the edge.
-		boolean gapAhead = canWalk && hasGapAhead(level, player, cardinal);
+		boolean grounded = isGrounded(player);
+		boolean gapAhead = canWalk && grounded && hasGapAhead(level, player, cardinal);
+		// Committing to a new gap jump → snapshot the direction so the next
+		// GAP_JUMP_LOCK_TICKS ticks are immune to mid-air cardinal flips.
+		if (gapAhead) {
+			gapJumpLockedDir = cardinal;
+			gapJumpLockedUntilTick = tickCounter + GAP_JUMP_LOCK_TICKS;
+		}
 
 		boolean dangerous = cfg.autoMineAvoidHazards && canWalk
 				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
 		// If we have a gap to jump and the "danger" we detected is just that 1-block
 		// hole (landing is fine), don't bail out — let the jump fire. Without this
 		// override, isStepDangerous flagged the hole and we entered HAZARD state.
-		if (gapAhead) dangerous = false;
+		// Same logic if we're mid-gap-jump-lock: trust the prior gap-detection
+		// decision so a mid-air isStepDangerous reading doesn't yank us back.
+		if (gapAhead || gapLocked) dangerous = false;
 		if (dangerous) {
 			if (hazardChatCooldown == 0) {
 				player.displayClientMessage(
-						Component.literal("[AutoMiner] Path blocked by lava / fall"),
+						Component.literal("[AutoMiner] Path blocked by lava / fall — trying another ore"),
 						true);
 				hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 			}
+			// "Продолжение копки через другой путь": blacklist this ore for the
+			// configured cooldown so selectTarget picks a different one on the
+			// next tick. Without this we'd keep banging into the same lava lake
+			// every tick forever — the user has to manually move the player to
+			// unstick the autominer. Picking a different ore is "find another
+			// route" by way of finding a different goal.
+			int cooldown = Math.max(40, cfg.autoMineTargetCooldownTicks);
+			blacklist.put(target, tickCounter + cooldown);
+			clearActiveTarget();
 			pendingInput = new Input(
 					false, false, false, false,
 					false,
@@ -999,20 +1042,41 @@ public final class AutoMiner {
 		// ore quicker; otherwise plain walk so we don't overshoot into a wall we just
 		// punched through. The speed preset can force sprint at the high end (4) or
 		// suppress sprint entirely at the low end (0).
+		//
+		// Exception: a 1-block gap requires sprint+jump for reliable clearance —
+		// a plain walking jump barely reaches the far edge and the player often
+		// slips back into the hole. So when gapAhead is true (or we're inside the
+		// post-commit lock window) force sprint regardless of preset.
 		boolean sprint = canWalk && (shouldSprint(player, target) || forceSprintBySpeedPreset(cfg))
 				&& !suppressSprintBySpeedPreset(cfg);
+		if (gapAhead || gapLocked) sprint = canWalk;
+		// Only fire the jump key when actually on the ground — otherwise we either
+		// waste the press (vanilla ignores jump while airborne) or, worse, queue
+		// it for the next ground tick and end up double-jumping right after
+		// landing, which looks like the bot is "hopping in place".
+		boolean wantJump = (blocked && grounded) || gapAhead;
 		pendingInput = new Input(
 				/* forward */ canWalk,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
-				/* jump */ blocked || gapAhead,
+				/* jump */ wantJump,
 				/* shift */ false,
 				/* sprint */ sprint);
 
 		if (miningTarget != null) {
 			gm.stopDestroyBlock();
 			miningTarget = null;
+		}
+	}
+
+	/** Safe wrapper around {@code player.onGround()}; defensive against unexpected
+	 *  state lookups in case the player reference is in a weird transition state. */
+	private static boolean isGrounded(LocalPlayer player) {
+		try {
+			return player.onGround();
+		} catch (Throwable t) {
+			return true; // pessimistic: treat as on-ground so jump still fires
 		}
 	}
 
