@@ -19,6 +19,12 @@ public class SearchModClient implements ClientModInitializer {
 	private static KeyMapping toggleEnabledKey;
 	private static KeyMapping toggleAutoMineKey;
 
+	/** Exposes the "open menu" binding so {@link ru.searchmod.client.gui.SearchScreen}
+	 *  can detect a re-press of the same key to toggle itself closed. */
+	public static KeyMapping getOpenMenuKey() {
+		return openMenuKey;
+	}
+
 	@Override
 	public void onInitializeClient() {
 		ConfigManager.load();

@@ -1,5 +1,8 @@
 package ru.searchmod.client.gui;
 
+import com.mojang.blaze3d.platform.InputConstants;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.EditBox;
@@ -11,6 +14,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.block.Block;
+import ru.searchmod.client.SearchModClient;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
 
@@ -36,13 +40,18 @@ import java.util.Set;
  *  +----------------------------------------------------------+
  * </pre>
  *
- * <p>The {@code SELECTED} tab shows two stacked sections — BLOCKS on top, ENTITIES on
+ * <p>The {@code SELECTED} tab shows two stacked panes — BLOCKS on top, ENTITIES on
  * bottom — each listing only the items currently in the corresponding selection set.
  * Clicking a row removes it from the selection (quick toggle-off without searching).
+ * The colored swatch on each row cycles through a preset palette so the player can
+ * recolor specific blocks / entities (tracers + chams).
  */
 public class SearchScreen extends Screen {
 	private static final int W = 260;
-	private static final int H = 250;
+	/** Panel height with the AutoMiner sub-menu collapsed. */
+	private static final int H_BASE = 264;
+	/** Panel height when the AutoMiner sub-menu is expanded — room for 3 sub-rows. */
+	private static final int H_EXPANDED = H_BASE + 56;
 	private static final int TITLE_H = 16;
 	private static final int TAB_H = 16;
 	private static final int ROW_H = 14;
@@ -60,6 +69,28 @@ public class SearchScreen extends Screen {
 	private static final int X_BTN = 0xFFAA3333;
 	private static final int X_BTN_HOVER = 0xFFCC4444;
 
+	/**
+	 * Color palette presented in SELECTED rows. Click the swatch on a row to cycle
+	 * through these — the chosen color is written to {@code blockColorOverrides} or
+	 * {@code entityColorOverrides} and used by both the renderer (tracers + chams)
+	 * and the GUI. The first slot (value {@code -1}) means "AUTO" — fall back to
+	 * the deterministic per-id color (current default).
+	 */
+	private static final int[] COLOR_PALETTE = new int[]{
+			-1, // AUTO (per-id hash)
+			0xFFFF4444, // red
+			0xFFFF8800, // orange
+			0xFFFFCC00, // yellow
+			0xFF44CC44, // green
+			0xFF00FFCC, // teal
+			0xFF00CCFF, // cyan
+			0xFF4477FF, // blue
+			0xFF8844FF, // violet
+			0xFFFF55FF, // magenta
+			0xFFFFFFFF, // white
+			0xFF888888  // gray
+	};
+
 	private enum Tab {
 		BLOCKS("BLOCKS"),
 		ENTITIES("ENTITIES"),
@@ -72,21 +103,10 @@ public class SearchScreen extends Screen {
 
 	/** Vertical spacing for a settings row. */
 	private static final int SETTINGS_ROW_H = 18;
-	/** Number of toggle rows in the SETTINGS tab. */
+	/** Number of toggle rows in the SETTINGS tab (the always-visible ones). */
 	private static final int SETTINGS_TOGGLE_COUNT = 5;
-	/**
-	 * Offset (from top of content area = panelY + TITLE_H + TAB_H) of the limit slider.
-	 * Leaves enough room for the toggle rows and a small gap for the "Limit:" label.
-	 */
-	private static final int SLIDER_DY = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT + 14;
-	/** Offset of the "REMOVE LIMIT" button (below the slider). */
-	private static final int UNLIMITED_DY = SLIDER_DY + 24;
-	/** Offset of the "Scan radius:" label. */
-	private static final int SCAN_RADIUS_LABEL_DY = UNLIMITED_DY + 28;
-	/** Offset of the scan-radius slider (right below its label). */
-	private static final int SCAN_RADIUS_SLIDER_DY = SCAN_RADIUS_LABEL_DY + 10;
-	/** Offset of the "Selected: X blocks, Y entities" status row. */
-	private static final int SELECTED_STATUS_DY = SCAN_RADIUS_SLIDER_DY + 22;
+	/** Extra rows added when the AutoMiner sub-menu is expanded. */
+	private static final int SUBMENU_ROW_COUNT = 3;
 
 	private int panelX;
 	private int panelY;
@@ -96,9 +116,19 @@ public class SearchScreen extends Screen {
 	private int dragOffX;
 	private int dragOffY;
 
+	/**
+	 * Scrollbar drag tracking. {@code activeScrollbar} = which list's scrollbar is
+	 * being dragged: 0=main (BLOCKS/ENTITIES list), 1=SELECTED blocks pane, 2=SELECTED
+	 * entities pane, -1=none. {@code scrollbarDragYOffset} captures where in the
+	 * thumb the user clicked so the thumb tracks the cursor without snapping.
+	 */
+	private int activeScrollbar = -1;
+	private int scrollbarDragYOffset = 0;
+
 	private EditBox searchBox;
 	private LimitSlider limitSlider;
 	private ScanRadiusSlider scanRadiusSlider;
+	private SpeedSlider speedSlider;
 
 	private final List<Item> allBlocks = new ArrayList<>();
 	private final List<Item> allEntities = new ArrayList<>();
@@ -114,6 +144,28 @@ public class SearchScreen extends Screen {
 
 	public SearchScreen() {
 		super(Component.literal("Search Mod"));
+	}
+
+	/** Active panel height — depends on whether the AutoMiner sub-menu is expanded. */
+	private int panelH() {
+		return ConfigManager.get().autoMineMenuExpanded ? H_EXPANDED : H_BASE;
+	}
+
+	/** Y offset (from settings content top) of the limit-label / limit-slider block. */
+	private int limitSliderDy() {
+		int extra = ConfigManager.get().autoMineMenuExpanded ? SETTINGS_ROW_H * SUBMENU_ROW_COUNT : 0;
+		return 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT + extra + 14;
+	}
+
+	private int unlimitedDy()        { return limitSliderDy() + 24; }
+	private int scanRadiusLabelDy()  { return unlimitedDy() + 28; }
+	private int scanRadiusSliderDy() { return scanRadiusLabelDy() + 10; }
+	private int selectedStatusDy()   { return scanRadiusSliderDy() + 22; }
+
+	/** Y offset of the SPEED slider inside the autoMine sub-menu (1st sub-row). */
+	private int submenuSpeedDy() {
+		int row = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT;
+		return row + 2;
 	}
 
 	@Override
@@ -153,14 +205,22 @@ public class SearchScreen extends Screen {
 		addRenderableWidget(searchBox);
 
 		limitSlider = new LimitSlider(
-				panelX + 12, panelY + TITLE_H + TAB_H + SLIDER_DY,
+				panelX + 12, panelY + TITLE_H + TAB_H + limitSliderDy(),
 				W - 24, 18, cfg.limit);
 		addRenderableWidget(limitSlider);
 
 		scanRadiusSlider = new ScanRadiusSlider(
-				panelX + 12, panelY + TITLE_H + TAB_H + SCAN_RADIUS_SLIDER_DY,
+				panelX + 12, panelY + TITLE_H + TAB_H + scanRadiusSliderDy(),
 				W - 24, 14, cfg.scanRadius);
 		addRenderableWidget(scanRadiusSlider);
+
+		// Speed slider for the AutoMiner sub-menu. Added unconditionally so its
+		// state survives tab switches; updateWidgetVisibility hides it when the
+		// sub-menu is collapsed (or the SETTINGS tab isn't active).
+		speedSlider = new SpeedSlider(
+				panelX + 22, panelY + TITLE_H + TAB_H + submenuSpeedDy(),
+				W - 34, 14, cfg.autoMineSpeedPreset);
+		addRenderableWidget(speedSlider);
 
 		refreshFilter();
 		updateWidgetVisibility();
@@ -171,7 +231,7 @@ public class SearchScreen extends Screen {
 	}
 
 	private int clampY(int y) {
-		return Math.max(0, Math.min(y, this.height - H));
+		return Math.max(0, Math.min(y, this.height - panelH()));
 	}
 
 	private List<Item> activeSource() {
@@ -215,17 +275,28 @@ public class SearchScreen extends Screen {
 		limitSlider.active = settingsVisible;
 		scanRadiusSlider.visible = settingsVisible;
 		scanRadiusSlider.active = settingsVisible;
+		boolean submenuVisible = settingsVisible && ConfigManager.get().autoMineMenuExpanded;
+		speedSlider.visible = submenuVisible;
+		speedSlider.active = submenuVisible;
 	}
 
 	private void movePanel(int dx, int dy) {
 		panelX = clampX(panelX + dx);
 		panelY = clampY(panelY + dy);
+		repositionWidgets();
+	}
+
+	/** Push all widget positions to match the current panel coordinates and
+	 *  sub-menu state. Called after every panel move or sub-menu toggle. */
+	private void repositionWidgets() {
 		searchBox.setX(panelX + 6);
 		searchBox.setY(panelY + TITLE_H + TAB_H + 4);
 		limitSlider.setX(panelX + 12);
-		limitSlider.setY(panelY + TITLE_H + TAB_H + SLIDER_DY);
+		limitSlider.setY(panelY + TITLE_H + TAB_H + limitSliderDy());
 		scanRadiusSlider.setX(panelX + 12);
-		scanRadiusSlider.setY(panelY + TITLE_H + TAB_H + SCAN_RADIUS_SLIDER_DY);
+		scanRadiusSlider.setY(panelY + TITLE_H + TAB_H + scanRadiusSliderDy());
+		speedSlider.setX(panelX + 22);
+		speedSlider.setY(panelY + TITLE_H + TAB_H + submenuSpeedDy());
 	}
 
 	@Override
@@ -237,6 +308,7 @@ public class SearchScreen extends Screen {
 	public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
 		super.render(g, mouseX, mouseY, partialTick);
 
+		int H = panelH();
 		g.fill(panelX, panelY, panelX + W, panelY + H, BG);
 		SearchConfig cfg = ConfigManager.get();
 		g.fill(panelX, panelY, panelX + W, panelY + TITLE_H, cfg.enabled ? TITLE_BG : TITLE_BG_DIS);
@@ -288,11 +360,31 @@ public class SearchScreen extends Screen {
 		drawToggleRow(g, cx, cy + row * 3, mx, my, "X-Ray (through walls)", cfg.xray);
 		drawToggleRow(g, cx, cy + row * 4, mx, my, "Auto Miner (B)", cfg.autoMine);
 
+		// Expand/collapse arrow next to "Auto Miner". Click handled in handleSettingsClick.
+		int arrowX = panelX + W - 24;
+		int arrowY = cy + row * 4 + 2;
+		boolean arrowHover = inside(mx, my, arrowX - 2, arrowY - 2, 16, 14);
+		String arrow = cfg.autoMineMenuExpanded ? "v" : ">";
+		g.fill(arrowX - 2, arrowY - 2, arrowX + 14, arrowY + 12,
+				arrowHover ? 0xFF3060A0 : 0xFF202028);
+		g.drawString(this.font, arrow, arrowX + 4, arrowY + 1, TEXT_PRIMARY, false);
+
+		if (cfg.autoMineMenuExpanded) {
+			int subStartY = cy + row * SETTINGS_TOGGLE_COUNT;
+			int speedY = subStartY;
+			g.drawString(this.font, "  Speed: " + speedPresetName(cfg.autoMineSpeedPreset),
+					cx + 4, speedY + 3, TEXT_PRIMARY, false);
+			int subToggleY1 = subStartY + row;
+			int subToggleY2 = subStartY + row * 2;
+			drawToggleRow(g, cx + 8, subToggleY1, mx, my, "Full inventory tool swap", cfg.autoMineUseFullInventory);
+			drawToggleRow(g, cx + 8, subToggleY2, mx, my, "Per-block tool", cfg.autoMinePerBlockTool);
+		}
+
 		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
-		g.drawString(this.font, limitTxt, cx, panelY + TITLE_H + TAB_H + SLIDER_DY - 12, TEXT_PRIMARY, false);
+		g.drawString(this.font, limitTxt, cx, panelY + TITLE_H + TAB_H + limitSliderDy() - 12, TEXT_PRIMARY, false);
 
 		int ubx = panelX + 12;
-		int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
+		int uby = panelY + TITLE_H + TAB_H + unlimitedDy();
 		int ubw = (W - 24);
 		int ubh = 16;
 		boolean ubHover = inside(mx, my, ubx, uby, ubw, ubh);
@@ -302,13 +394,24 @@ public class SearchScreen extends Screen {
 		int sw = this.font.width(s);
 		g.drawString(this.font, s, ubx + (ubw - sw) / 2, uby + 4, TEXT_PRIMARY, false);
 
-		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_LABEL_DY;
+		int hy = panelY + TITLE_H + TAB_H + scanRadiusLabelDy();
 		g.drawString(this.font, "Scan radius: " + cfg.scanRadius + " chunks",
 				cx, hy, TEXT_PRIMARY, false);
-		// Slider itself is rendered by addRenderableWidget at SCAN_RADIUS_SLIDER_DY.
+		// Scan radius slider rendered by addRenderableWidget.
 		g.drawString(this.font, "Selected: " + cfg.selectedBlocks.size() + " blocks, "
 						+ cfg.selectedEntities.size() + " entities",
-				cx, panelY + TITLE_H + TAB_H + SELECTED_STATUS_DY, TEXT_SECONDARY, false);
+				cx, panelY + TITLE_H + TAB_H + selectedStatusDy(), TEXT_SECONDARY, false);
+	}
+
+	private static String speedPresetName(int preset) {
+		return switch (preset) {
+			case 0 -> "Very slow";
+			case 1 -> "Slow";
+			case 2 -> "Normal";
+			case 3 -> "Fast";
+			case 4 -> "Very fast";
+			default -> "?";
+		};
 	}
 
 	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
@@ -324,7 +427,7 @@ public class SearchScreen extends Screen {
 		int x0 = panelX + 4;
 		int y0 = panelY + TITLE_H + TAB_H + 22;
 		int x1 = panelX + W - 4;
-		int y1 = panelY + H - 4;
+		int y1 = panelY + panelH() - 14;
 		g.fill(x0, y0, x1, y1, 0xFF14141A);
 		Set<String> sel = activeSelection();
 
@@ -344,7 +447,7 @@ public class SearchScreen extends Screen {
 			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
 			g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
 			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
-			int maxW = x1 - (x0 + 18) - 4;
+			int maxW = x1 - (x0 + 18) - 6;
 			while (this.font.width(label) > maxW && label.length() > 4) {
 				label = label.substring(0, label.length() - 2);
 			}
@@ -352,16 +455,12 @@ public class SearchScreen extends Screen {
 		}
 		g.disableScissor();
 
+		// Scrollbar — 5px wide, easier to click+drag than the previous 3px sliver.
 		if (maxScroll > 0) {
-			int sbX = x1 - 3;
-			int sbH = (y1 - y0);
-			g.fill(sbX, y0, sbX + 3, y1, 0xFF202028);
-			int thumbH = Math.max(10, sbH * rowsVisible / total);
-			int thumbY = y0 + (sbH - thumbH) * listScroll / maxScroll;
-			g.fill(sbX, thumbY, sbX + 3, thumbY + thumbH, 0xFF6080C0);
+			drawScrollbar(g, x1 - 5, y0, x1, y1, rowsVisible, total, listScroll, maxScroll, mx, my);
 		}
 
-		int sy = y1 - 10;
+		int sy = panelY + panelH() - 12;
 		String info = "selected " + (sel == null ? 0 : sel.size()) + "  |  showing " + total
 				+ (tab == Tab.BLOCKS ? " blocks" : " entities");
 		g.drawString(this.font, info, panelX + 6, sy, TEXT_SECONDARY, false);
@@ -374,32 +473,33 @@ public class SearchScreen extends Screen {
 	private void renderSelected(GuiGraphics g, int mx, int my) {
 		SearchConfig cfg = ConfigManager.get();
 		int contentTop = panelY + TITLE_H + TAB_H + 4;
-		int contentBottom = panelY + H - 4;
+		int contentBottom = panelY + panelH() - 4;
 		int contentHeight = contentBottom - contentTop;
 		int headerH = 12;
 		int halfH = contentHeight / 2;
 
-		// BLOCKS section (top)
 		int bTop = contentTop;
 		int bBottom = contentTop + halfH - 2;
 		drawSelectedSection(g, mx, my,
 				"BLOCKS (" + cfg.selectedBlocks.size() + ")",
 				bTop, bBottom, headerH,
 				toItems(cfg.selectedBlocks, blockById),
-				selectedBlocksScroll);
+				cfg.blockColorOverrides,
+				selectedBlocksScroll,
+				/* isBlockSection */ true);
 
-		// ENTITIES section (bottom)
 		int eTop = bBottom + 4;
 		int eBottom = contentBottom;
 		drawSelectedSection(g, mx, my,
 				"ENTITIES (" + cfg.selectedEntities.size() + ")",
 				eTop, eBottom, headerH,
 				toItems(cfg.selectedEntities, entityById),
-				selectedEntitiesScroll);
+				cfg.entityColorOverrides,
+				selectedEntitiesScroll,
+				/* isBlockSection */ false);
 	}
 
-	/** Materialize the selection-set into Items (preserve insertion order is fine
-	 *  since the set is a HashSet — we sort by id for stable display). */
+	/** Materialize the selection-set into Items (sorted by id for stable display). */
 	private List<Item> toItems(Set<String> ids, Map<String, Item> registry) {
 		List<Item> items = new ArrayList<>(ids.size());
 		for (String id : ids) {
@@ -412,14 +512,13 @@ public class SearchScreen extends Screen {
 
 	private void drawSelectedSection(GuiGraphics g, int mx, int my,
 									 String header, int top, int bottom, int headerH,
-									 List<Item> items, int scroll) {
+									 List<Item> items, Map<String, Integer> colorOverrides,
+									 int scroll, boolean isBlockSection) {
 		int x0 = panelX + 4;
 		int x1 = panelX + W - 4;
-		// Header
 		g.fill(x0, top, x1, top + headerH, 0xFF202030);
 		g.drawString(this.font, header, x0 + 4, top + 2, TEXT_PRIMARY, false);
 
-		// List area
 		int listTop = top + headerH + 1;
 		int listBottom = bottom;
 		g.fill(x0, listTop, x1, listBottom, SECTION_BG);
@@ -434,41 +533,84 @@ public class SearchScreen extends Screen {
 		for (int i = 0; i < rowsVisible && (i + scroll) < total; i++) {
 			Item item = items.get(i + scroll);
 			int ry = listTop + i * ROW_H;
-			boolean rowHover = inside(mx, my, x0, ry, x1 - x0, ROW_H);
-			if (rowHover) g.fill(x0, ry, x1, ry + ROW_H, 0xFF242430);
+			boolean rowHover = inside(mx, my, x0 + 28, ry, x1 - x0 - 28, ROW_H);
+			if (rowHover) g.fill(x0 + 28, ry, x1, ry + ROW_H, 0xFF242430);
 
-			// "X" remove button on the left
 			boolean xHover = inside(mx, my, x0 + 4, ry + 2, 10, 10);
 			int xBg = xHover ? X_BTN_HOVER : X_BTN;
 			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, xBg);
 			int xw = this.font.width("x");
 			g.drawString(this.font, "x", x0 + 4 + (10 - xw) / 2, ry + 3, TEXT_PRIMARY, false);
 
+			// Color swatch — current effective color for this id; click to cycle palette.
+			int swatchX = x0 + 16;
+			int swatchY = ry + 2;
+			int swatchW = 10;
+			int swatchH = 10;
+			int swatchColor = effectiveSwatchColor(item.id(), colorOverrides);
+			boolean swatchHover = inside(mx, my, swatchX, swatchY, swatchW, swatchH);
+			g.fill(swatchX - 1, swatchY - 1, swatchX + swatchW + 1, swatchY + swatchH + 1,
+					swatchHover ? 0xFFCCCCCC : 0xFF000000);
+			g.fill(swatchX, swatchY, swatchX + swatchW, swatchY + swatchH, swatchColor);
+
 			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
-			int maxW = x1 - (x0 + 18) - 4;
+			int maxW = x1 - (x0 + 32) - 6;
 			while (this.font.width(label) > maxW && label.length() > 4) {
 				label = label.substring(0, label.length() - 2);
 			}
-			g.drawString(this.font, label, x0 + 18, ry + 3, TEXT_PRIMARY, false);
+			g.drawString(this.font, label, x0 + 32, ry + 3, TEXT_PRIMARY, false);
 		}
 		g.disableScissor();
 
 		if (maxScroll > 0) {
-			int sbX = x1 - 3;
-			int sbH = (listBottom - listTop);
-			g.fill(sbX, listTop, sbX + 3, listBottom, 0xFF202028);
-			int thumbH = Math.max(10, sbH * rowsVisible / total);
-			int thumbY = listTop + (sbH - thumbH) * scroll / maxScroll;
-			g.fill(sbX, thumbY, sbX + 3, thumbY + thumbH, 0xFF6080C0);
+			drawScrollbar(g, x1 - 5, listTop, x1, listBottom, rowsVisible, total, scroll, maxScroll, mx, my);
 		}
 
 		if (total == 0) {
 			g.drawString(this.font, "<empty>", x0 + 6, listTop + 4, TEXT_SECONDARY, false);
 		}
 
-		// Persist clamped scroll back to the appropriate field.
-		if (header.startsWith("BLOCKS")) selectedBlocksScroll = scroll;
+		if (isBlockSection) selectedBlocksScroll = scroll;
 		else selectedEntitiesScroll = scroll;
+	}
+
+	/** Common scrollbar render. Geometry must match {@link #scrollbarThumbBounds}
+	 *  exactly because the click handlers reconstruct hit-boxes from those metrics. */
+	private void drawScrollbar(GuiGraphics g, int sbX, int y0, int x1, int y1,
+								int rowsVisible, int total, int scroll, int maxScroll,
+								int mx, int my) {
+		int sbW = x1 - sbX;
+		int sbH = (y1 - y0);
+		int trackBg = 0xFF202028;
+		g.fill(sbX, y0, x1, y1, trackBg);
+		int thumbH = Math.max(12, sbH * rowsVisible / total);
+		int thumbY = y0 + (sbH - thumbH) * scroll / maxScroll;
+		boolean thumbHover = inside(mx, my, sbX, thumbY, sbW, thumbH);
+		int thumbColor = thumbHover || activeScrollbar >= 0 ? 0xFF80A0E0 : 0xFF6080C0;
+		g.fill(sbX, thumbY, x1, thumbY + thumbH, thumbColor);
+	}
+
+	/** Compute thumb bounds for a scrollbar so click-tests in mouseClicked don't
+	 *  reimplement the geometry. */
+	private static int[] scrollbarThumbBounds(int y0, int y1, int rowsVisible,
+											  int total, int scroll, int maxScroll) {
+		if (maxScroll <= 0) return null;
+		int sbH = y1 - y0;
+		int thumbH = Math.max(12, sbH * rowsVisible / total);
+		int thumbY = y0 + (sbH - thumbH) * scroll / maxScroll;
+		return new int[]{thumbY, thumbH};
+	}
+
+	/** What color should the swatch display? Falls back to the deterministic hash
+	 *  color when there is no override. */
+	private int effectiveSwatchColor(String id, Map<String, Integer> overrides) {
+		Integer override = overrides == null ? null : overrides.get(id);
+		if (override != null) return 0xFF000000 | (override & 0xFFFFFF);
+		float[] rgb = ru.searchmod.client.scan.SearchScanner.colorForId(id);
+		int r = (int) (rgb[0] * 255) & 0xFF;
+		int gg = (int) (rgb[1] * 255) & 0xFF;
+		int b = (int) (rgb[2] * 255) & 0xFF;
+		return 0xFF000000 | (r << 16) | (gg << 8) | b;
 	}
 
 	@Override
@@ -505,18 +647,33 @@ public class SearchScreen extends Screen {
 			return true;
 		}
 
+		// Scrollbar drag-start before any per-tab handling so the user can grab the
+		// scrollbar even if the click also happens to overlap a row.
+		if (tab == Tab.BLOCKS || tab == Tab.ENTITIES) {
+			if (tryStartScrollbarDrag(0, (int) mx, (int) my)) return true;
+		} else if (tab == Tab.SELECTED) {
+			if (tryStartScrollbarDrag(1, (int) mx, (int) my)) return true;
+			if (tryStartScrollbarDrag(2, (int) mx, (int) my)) return true;
+		}
+
 		if (tab == Tab.SETTINGS) {
-			return handleSettingsClick((int) mx, (int) my);
+			// Try our custom click handling first (toggles, REMOVE LIMIT button,
+			// automine sub-menu). If nothing matches, fall through to super so the
+			// slider widgets (Limit, Scan radius, Speed) get the click — otherwise
+			// the sliders look broken because we eat the event.
+			if (handleSettingsClick((int) mx, (int) my)) return true;
+			return super.mouseClicked(ev, dblClick);
 		}
 		if (tab == Tab.SELECTED) {
-			return handleSelectedClick((int) mx, (int) my);
+			if (handleSelectedClick((int) mx, (int) my)) return true;
+			return super.mouseClicked(ev, dblClick);
 		}
 
 		// BLOCKS / ENTITIES list click
 		int x0 = panelX + 4;
 		int y0 = panelY + TITLE_H + TAB_H + 22;
 		int x1 = panelX + W - 4;
-		int y1 = panelY + H - 4;
+		int y1 = panelY + panelH() - 14;
 		if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
 			int rowsVisible = (y1 - y0) / ROW_H;
 			int row = (int) ((my - y0) / ROW_H);
@@ -534,6 +691,99 @@ public class SearchScreen extends Screen {
 		}
 
 		return super.mouseClicked(ev, dblClick);
+	}
+
+	/** Probe the given scrollbar (kind = 0/1/2) for a thumb-hit and, if hit, capture
+	 *  drag-offset and start tracking. Returns true if a drag was started or the
+	 *  track was clicked for page-scroll. */
+	private boolean tryStartScrollbarDrag(int kind, int mx, int my) {
+		int[] box = scrollbarHitBox(kind);
+		if (box == null) return false;
+		int sbX = box[0];
+		int y0 = box[1];
+		int x1 = box[2];
+		int y1 = box[3];
+		int total = box[4];
+		int rowsVisible = box[5];
+		int scroll = box[6];
+		int maxScroll = Math.max(0, total - rowsVisible);
+		if (maxScroll <= 0) return false;
+		if (mx < sbX || mx >= x1) return false;
+		if (my < y0 || my >= y1) return false;
+		int[] thumb = scrollbarThumbBounds(y0, y1, rowsVisible, total, scroll, maxScroll);
+		if (thumb == null) return false;
+		int thumbY = thumb[0];
+		int thumbH = thumb[1];
+		if (my >= thumbY && my < thumbY + thumbH) {
+			activeScrollbar = kind;
+			scrollbarDragYOffset = my - thumbY;
+			return true;
+		}
+		int pageRows = Math.max(1, rowsVisible - 1);
+		if (my < thumbY) {
+			setScroll(kind, scroll - pageRows);
+		} else {
+			setScroll(kind, scroll + pageRows);
+		}
+		return true;
+	}
+
+	/** Hit-box / metrics for a scrollbar by kind:
+	 *  {sbX, y0, x1, y1, total, rowsVisible, scroll}. */
+	private int[] scrollbarHitBox(int kind) {
+		if (kind == 0) {
+			int x0 = panelX + 4;
+			int x1 = panelX + W - 4;
+			int y0 = panelY + TITLE_H + TAB_H + 22;
+			int y1 = panelY + panelH() - 14;
+			int sbX = x1 - 5;
+			int rowsVisible = (y1 - y0) / ROW_H;
+			int total = filtered.size();
+			return new int[]{sbX, y0, x1, y1, total, rowsVisible, listScroll};
+		}
+		SearchConfig cfg = ConfigManager.get();
+		int contentTop = panelY + TITLE_H + TAB_H + 4;
+		int contentBottom = panelY + panelH() - 4;
+		int contentHeight = contentBottom - contentTop;
+		int headerH = 12;
+		int halfH = contentHeight / 2;
+		int bTop = contentTop;
+		int bBottom = contentTop + halfH - 2;
+		int eTop = bBottom + 4;
+		int eBottom = contentBottom;
+		int x0 = panelX + 4;
+		int x1 = panelX + W - 4;
+		int sbX = x1 - 5;
+		if (kind == 1) {
+			int listTop = bTop + headerH + 1;
+			int listBottom = bBottom;
+			int rowsVisible = Math.max(1, (listBottom - listTop) / ROW_H);
+			return new int[]{sbX, listTop, x1, listBottom,
+					cfg.selectedBlocks.size(), rowsVisible, selectedBlocksScroll};
+		} else if (kind == 2) {
+			int listTop = eTop + headerH + 1;
+			int listBottom = eBottom;
+			int rowsVisible = Math.max(1, (listBottom - listTop) / ROW_H);
+			return new int[]{sbX, listTop, x1, listBottom,
+					cfg.selectedEntities.size(), rowsVisible, selectedEntitiesScroll};
+		}
+		return null;
+	}
+
+	private void setScroll(int kind, int newScroll) {
+		int[] box = scrollbarHitBox(kind);
+		if (box == null) return;
+		int total = box[4];
+		int rowsVisible = box[5];
+		int max = Math.max(0, total - rowsVisible);
+		if (newScroll < 0) newScroll = 0;
+		if (newScroll > max) newScroll = max;
+		switch (kind) {
+			case 0 -> listScroll = newScroll;
+			case 1 -> selectedBlocksScroll = newScroll;
+			case 2 -> selectedEntitiesScroll = newScroll;
+			default -> {}
+		}
 	}
 
 	private boolean handleSettingsClick(int mx, int my) {
@@ -561,13 +811,39 @@ public class SearchScreen extends Screen {
 			ConfigManager.save();
 			return true;
 		}
-		if (inside(mx, my, cx, cy + row * 4, W - 24, 14)) {
+		int arrowX = panelX + W - 24;
+		int arrowY = cy + row * 4 + 2;
+		if (inside(mx, my, arrowX - 2, arrowY - 2, 16, 14)) {
+			cfg.autoMineMenuExpanded = !cfg.autoMineMenuExpanded;
+			ConfigManager.save();
+			// Re-clamp panel position so the (now taller/shorter) panel still fits.
+			panelY = clampY(panelY);
+			repositionWidgets();
+			updateWidgetVisibility();
+			return true;
+		}
+		if (inside(mx, my, cx, cy + row * 4, W - 28, 14)) {
 			cfg.autoMine = !cfg.autoMine;
 			ConfigManager.save();
 			return true;
 		}
+		if (cfg.autoMineMenuExpanded) {
+			int subStartY = cy + row * SETTINGS_TOGGLE_COUNT;
+			int subToggleY1 = subStartY + row;
+			int subToggleY2 = subStartY + row * 2;
+			if (inside(mx, my, cx + 8, subToggleY1, W - 32, 14)) {
+				cfg.autoMineUseFullInventory = !cfg.autoMineUseFullInventory;
+				ConfigManager.save();
+				return true;
+			}
+			if (inside(mx, my, cx + 8, subToggleY2, W - 32, 14)) {
+				cfg.autoMinePerBlockTool = !cfg.autoMinePerBlockTool;
+				ConfigManager.save();
+				return true;
+			}
+		}
 		int ubx = panelX + 12;
-		int uby = panelY + TITLE_H + TAB_H + UNLIMITED_DY;
+		int uby = panelY + TITLE_H + TAB_H + unlimitedDy();
 		int ubw = (W - 24);
 		int ubh = 16;
 		if (inside(mx, my, ubx, uby, ubw, ubh)) {
@@ -576,17 +852,16 @@ public class SearchScreen extends Screen {
 			ConfigManager.save();
 			return true;
 		}
-		// Scan radius is now driven by ScanRadiusSlider — no click handling here.
 		return false;
 	}
 
-	/** Click handling for SELECTED tab. Anywhere on a row removes the item from
-	 *  the selection — the prominent "x" button on the left is mostly a visual
-	 *  affordance. */
+	/** Click handling for SELECTED tab. The X button (left) removes the row, the
+	 *  color swatch cycles through {@link #COLOR_PALETTE}; clicking anywhere else
+	 *  on the row also removes it. */
 	private boolean handleSelectedClick(int mx, int my) {
 		SearchConfig cfg = ConfigManager.get();
 		int contentTop = panelY + TITLE_H + TAB_H + 4;
-		int contentBottom = panelY + H - 4;
+		int contentBottom = panelY + panelH() - 4;
 		int contentHeight = contentBottom - contentTop;
 		int headerH = 12;
 		int halfH = contentHeight / 2;
@@ -600,12 +875,12 @@ public class SearchScreen extends Screen {
 		List<Item> entities = toItems(cfg.selectedEntities, entityById);
 
 		if (clickSelectedSection(mx, my, bTop, bBottom, headerH, blocks,
-				selectedBlocksScroll, cfg.selectedBlocks)) {
+				selectedBlocksScroll, cfg.selectedBlocks, cfg.blockColorOverrides)) {
 			ConfigManager.save();
 			return true;
 		}
 		if (clickSelectedSection(mx, my, eTop, eBottom, headerH, entities,
-				selectedEntitiesScroll, cfg.selectedEntities)) {
+				selectedEntitiesScroll, cfg.selectedEntities, cfg.entityColorOverrides)) {
 			ConfigManager.save();
 			return true;
 		}
@@ -613,7 +888,8 @@ public class SearchScreen extends Screen {
 	}
 
 	private boolean clickSelectedSection(int mx, int my, int top, int bottom, int headerH,
-										 List<Item> items, int scroll, Set<String> target) {
+										 List<Item> items, int scroll, Set<String> target,
+										 Map<String, Integer> overrides) {
 		int x0 = panelX + 4;
 		int x1 = panelX + W - 4;
 		int listTop = top + headerH + 1;
@@ -626,8 +902,47 @@ public class SearchScreen extends Screen {
 		if (row < 0 || row >= rowsVisible) return false;
 		if (idx < 0 || idx >= items.size()) return false;
 		Item item = items.get(idx);
+		int ry = listTop + row * ROW_H;
+
+		// X button click → remove.
+		if (inside(mx, my, x0 + 4, ry + 2, 10, 10)) {
+			target.remove(item.id());
+			overrides.remove(item.id());
+			return true;
+		}
+		// Color swatch click → cycle palette.
+		int swatchX = x0 + 16;
+		int swatchY = ry + 2;
+		if (inside(mx, my, swatchX, swatchY, 10, 10)) {
+			cyclePaletteColor(item.id(), overrides);
+			return true;
+		}
+		// Anywhere else on the row → remove.
 		target.remove(item.id());
+		overrides.remove(item.id());
 		return true;
+	}
+
+	/** Cycle through {@link #COLOR_PALETTE}. Slot 0 (value -1) means "AUTO" — clear
+	 *  the override. Cycle order is fixed so the user gets a predictable progression. */
+	private void cyclePaletteColor(String id, Map<String, Integer> overrides) {
+		Integer current = overrides.get(id);
+		int currentIdx = 0;
+		if (current != null) {
+			int currentRgb = current & 0xFFFFFF;
+			for (int i = 1; i < COLOR_PALETTE.length; i++) {
+				if ((COLOR_PALETTE[i] & 0xFFFFFF) == currentRgb) {
+					currentIdx = i;
+					break;
+				}
+			}
+		}
+		int nextIdx = (currentIdx + 1) % COLOR_PALETTE.length;
+		if (COLOR_PALETTE[nextIdx] == -1) {
+			overrides.remove(id);
+		} else {
+			overrides.put(id, COLOR_PALETTE[nextIdx] & 0xFFFFFF);
+		}
 	}
 
 	@Override
@@ -637,6 +952,10 @@ public class SearchScreen extends Screen {
 			ConfigManager.get().guiX = panelX;
 			ConfigManager.get().guiY = panelY;
 			ConfigManager.save();
+			return true;
+		}
+		if (activeScrollbar >= 0) {
+			activeScrollbar = -1;
 			return true;
 		}
 		return super.mouseReleased(ev);
@@ -650,6 +969,29 @@ public class SearchScreen extends Screen {
 			movePanel(newX - panelX, newY - panelY);
 			return true;
 		}
+		if (activeScrollbar >= 0) {
+			int[] box = scrollbarHitBox(activeScrollbar);
+			if (box != null) {
+				int y0 = box[1];
+				int y1 = box[3];
+				int total = box[4];
+				int rowsVisible = box[5];
+				int maxScroll = Math.max(0, total - rowsVisible);
+				if (maxScroll > 0) {
+					int sbH = y1 - y0;
+					int thumbH = Math.max(12, sbH * rowsVisible / total);
+					int newThumbY = (int) ev.y() - scrollbarDragYOffset;
+					int trackH = sbH - thumbH;
+					if (trackH <= 0) return true;
+					int newThumbRel = newThumbY - y0;
+					if (newThumbRel < 0) newThumbRel = 0;
+					if (newThumbRel > trackH) newThumbRel = trackH;
+					int newScroll = (int) Math.round((newThumbRel / (double) trackH) * maxScroll);
+					setScroll(activeScrollbar, newScroll);
+				}
+			}
+			return true;
+		}
 		return super.mouseDragged(ev, dx, dy);
 	}
 
@@ -659,7 +1001,7 @@ public class SearchScreen extends Screen {
 			int x0 = panelX + 4;
 			int y0 = panelY + TITLE_H + TAB_H + 22;
 			int x1 = panelX + W - 4;
-			int y1 = panelY + H - 4;
+			int y1 = panelY + panelH() - 14;
 			if (mx >= x0 && mx < x1 && my >= y0 && my < y1) {
 				listScroll -= (int) Math.signum(sy) * 3;
 				int rowsVisible = (y1 - y0) / ROW_H;
@@ -671,7 +1013,7 @@ public class SearchScreen extends Screen {
 		} else if (tab == Tab.SELECTED) {
 			SearchConfig cfg = ConfigManager.get();
 			int contentTop = panelY + TITLE_H + TAB_H + 4;
-			int contentBottom = panelY + H - 4;
+			int contentBottom = panelY + panelH() - 4;
 			int contentHeight = contentBottom - contentTop;
 			int headerH = 12;
 			int halfH = contentHeight / 2;
@@ -704,7 +1046,28 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent ev) {
+		// Re-press the "open menu" key (default R) while the screen is open ⇒ close it.
+		// Lets the user toggle the GUI with a single key without reaching for ESC.
+		if (isOpenMenuKey(ev)) {
+			this.onClose();
+			return true;
+		}
 		return super.keyPressed(ev);
+	}
+
+	/** True if the keypress matches the user-configurable "open menu" keybind.
+	 *  Uses {@link KeyMapping#matches(int, int)} so it works for rebinds and
+	 *  scan-code-only keys (numpad, etc.) without us having to manually
+	 *  reconstruct the {@code InputConstants.Key}. */
+	private static boolean isOpenMenuKey(KeyEvent ev) {
+		try {
+			KeyMapping km = SearchModClient.getOpenMenuKey();
+			if (km == null) return false;
+			return km.matches(ev);
+		} catch (Throwable t) {
+			// Any unexpected lookup failure → not our key; fall through to default handling.
+			return false;
+		}
 	}
 
 	@Override
@@ -719,8 +1082,7 @@ public class SearchScreen extends Screen {
 		return mx >= x && mx < x + w && my >= y && my < y + h;
 	}
 
-	/** Slider 1..16 controlling SearchConfig.scanRadius (chunks).
-	 *  Same shape as LimitSlider but writes scanRadius and has no "unlimited". */
+	/** Slider 1..16 controlling SearchConfig.scanRadius (chunks). */
 	private static class ScanRadiusSlider extends AbstractSliderButton {
 		private static final int MIN_CHUNKS = 1;
 		private static final int MAX_CHUNKS = 16;
@@ -784,11 +1146,39 @@ public class SearchScreen extends Screen {
 
 		@Override
 		protected void applyValue() {
-			// Dragging the slider is the user's explicit intent to set a limit, so
-			// it must take effect even if "REMOVE LIMIT" was previously active —
-			// otherwise the slider silently does nothing and looks broken.
 			SearchConfig cfg = ConfigManager.get();
 			cfg.limit = fromSlider(this.value);
+			ConfigManager.save();
+		}
+	}
+
+	/** Slider 0..4 controlling SearchConfig.autoMineSpeedPreset. */
+	private static class SpeedSlider extends AbstractSliderButton {
+		SpeedSlider(int x, int y, int width, int height, int currentPreset) {
+			super(x, y, width, height, Component.literal("Speed"),
+					toSlider(currentPreset));
+			updateMessage();
+		}
+
+		private static double toSlider(int v) {
+			int c = Math.max(0, Math.min(4, v));
+			return c / 4.0;
+		}
+
+		private static int fromSlider(double s) {
+			int c = (int) Math.round(s * 4.0);
+			return Math.max(0, Math.min(4, c));
+		}
+
+		@Override
+		protected void updateMessage() {
+			this.setMessage(Component.literal(speedPresetName(fromSlider(this.value))));
+		}
+
+		@Override
+		protected void applyValue() {
+			SearchConfig cfg = ConfigManager.get();
+			cfg.autoMineSpeedPreset = fromSlider(this.value);
 			ConfigManager.save();
 		}
 	}
