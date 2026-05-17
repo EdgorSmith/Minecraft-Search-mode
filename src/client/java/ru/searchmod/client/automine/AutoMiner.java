@@ -154,6 +154,8 @@ public final class AutoMiner {
 	private static int bfsCacheTick = -1000;
 	/** Last tick {@link #isStillSelected} was actually run on the active target. */
 	private static int stillSelectedLastTick = -1000;
+	/** Position the still-selected cache was computed against; null = invalid. */
+	private static BlockPos stillSelectedCachePos = null;
 	/** Cached result of the last {@link #isStillSelected} call for the active target. */
 	private static boolean stillSelectedCachedValue = true;
 	/**
@@ -180,6 +182,11 @@ public final class AutoMiner {
 	private static double activeOreStartZ;
 	/** Last tick (in {@link #tickCounter}) at which we made measurable progress toward {@link #activeOreTarget}. */
 	private static int lastProgressTick = 0;
+	/** Last cardinal direction the walker / tunneler committed to. Used by
+	 *  {@link #bestForwardDir} to break ties in favor of the previous pick — without
+	 *  this the autominer can flap between two near-equal directions every tick and
+	 *  visually run "back and forth". Reset on target change. */
+	private static Direction lastWalkDir = null;
 	/** Cooldown map: target pos → tick at which the cooldown expires. */
 	private static final Map<BlockPos, Integer> blacklist = new HashMap<>();
 	/** Monotonic tick counter — used for the cooldown map. */
@@ -355,12 +362,15 @@ public final class AutoMiner {
 	/** {@link #isStillSelected} but throttled — recomputes at most every
 	 *  {@link #STILL_SELECTED_RECHECK_PERIOD_TICKS} ticks per active target. The
 	 *  block at a given pos doesn't usually change identity mid-mining; if it does
-	 *  (someone replaced the ore), we'll catch it within a few ticks. */
+	 *  (someone replaced the ore), we'll catch it within a few ticks. Cache is
+	 *  keyed by {@code pos} so switching active targets invalidates it immediately. */
 	private static boolean isStillSelectedCached(ClientLevel level, BlockPos pos, SearchConfig cfg) {
-		if (tickCounter - stillSelectedLastTick < STILL_SELECTED_RECHECK_PERIOD_TICKS) {
+		if (stillSelectedCachePos != null && stillSelectedCachePos.equals(pos)
+				&& tickCounter - stillSelectedLastTick < STILL_SELECTED_RECHECK_PERIOD_TICKS) {
 			return stillSelectedCachedValue;
 		}
 		stillSelectedCachedValue = isStillSelected(level, pos, cfg);
+		stillSelectedCachePos = pos;
 		stillSelectedLastTick = tickCounter;
 		return stillSelectedCachedValue;
 	}
@@ -420,15 +430,26 @@ public final class AutoMiner {
 			activeOreStartY = player.getY();
 			activeOreStartZ = player.getZ();
 			lastProgressTick = tickCounter;
+			// Reset walk-dir hysteresis: a new target may need a different cardinal,
+			// and we'd rather pick the right one fresh than carry over the old bias.
+			lastWalkDir = null;
 			return;
 		}
 		activeOreTargetTicks++;
 
 		// Did we make measurable progress toward the target since last check?
+		//
+		// "Progress" = either the player walked at least 1 block since the last
+		// snapshot, OR we're currently breaking a block (miningTarget != null).
+		// Without the mining clause, the autominer would blacklist its own target
+		// after 6s of standing still mining a hard block (obsidian etc.) and then
+		// run off to a different ore, causing visible "back and forth" behavior.
 		double dx = player.getX() - activeOreStartX;
 		double dy = player.getY() - activeOreStartY;
 		double dz = player.getZ() - activeOreStartZ;
-		if (dx * dx + dy * dy + dz * dz >= 1.0) {
+		boolean movedFar = dx * dx + dy * dy + dz * dz >= 1.0;
+		boolean breakingBlock = miningTarget != null;
+		if (movedFar || breakingBlock) {
 			activeOreStartX = player.getX();
 			activeOreStartY = player.getY();
 			activeOreStartZ = player.getZ();
@@ -450,6 +471,7 @@ public final class AutoMiner {
 	private static void clearActiveTarget() {
 		activeOreTarget = null;
 		activeOreTargetTicks = 0;
+		lastWalkDir = null;
 	}
 
 	private static boolean isBlacklisted(BlockPos pos) {
@@ -743,7 +765,9 @@ public final class AutoMiner {
 	/**
 	 * Best horizontal direction to tunnel in. Prefers directions with open air
 	 * (no new break needed) over directions that require breaking a wall. Among
-	 * equally-feasible options, picks the one closest to "toward target".
+	 * equally-feasible options, picks the one closest to "toward target", with
+	 * a small stickiness bonus for {@link #lastWalkDir} so micro-changes in
+	 * player position can't flip the chosen direction every tick.
 	 */
 	private static Direction bestForwardDir(ClientLevel level, LocalPlayer player, BlockPos target) {
 		BlockPos feet = player.blockPosition();
@@ -760,11 +784,18 @@ public final class AutoMiner {
 			double dot = d.getStepX() * dxT + d.getStepZ() * dzT;
 			double score = dot;
 			if (clearFeet && clearHead) score += 100.0; // huge bonus for not breaking
+			// Stickiness: small bonus for the direction we picked last tick. This
+			// only matters when scores are otherwise within ~5 units of each other —
+			// not enough to override a real "this side is open / target is over
+			// there" signal, but enough to stop direction flapping at intersections
+			// where two cardinals look equally good.
+			if (d == lastWalkDir) score += 5.0;
 			if (score > bestScore) {
 				bestScore = score;
 				best = d;
 			}
 		}
+		lastWalkDir = best;
 		return best;
 	}
 

@@ -744,8 +744,10 @@ public class SearchScreen extends Screen {
 
 		@Override
 		protected void applyValue() {
+			// Dragging the slider is the user's explicit intent to set a limit, so
+			// it must take effect even if "REMOVE LIMIT" was previously active —
+			// otherwise the slider silently does nothing and looks broken.
 			SearchConfig cfg = ConfigManager.get();
-			if (cfg.limit < 0) return;
 			cfg.limit = fromSlider(this.value);
 			ConfigManager.save();
 		}
