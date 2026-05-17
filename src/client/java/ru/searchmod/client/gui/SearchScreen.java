@@ -81,8 +81,12 @@ public class SearchScreen extends Screen {
 	private static final int SLIDER_DY = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT + 14;
 	/** Offset of the "REMOVE LIMIT" button (below the slider). */
 	private static final int UNLIMITED_DY = SLIDER_DY + 24;
-	/** Offset of the scan-radius row. */
-	private static final int SCAN_RADIUS_DY = UNLIMITED_DY + 28;
+	/** Offset of the "Scan radius:" label. */
+	private static final int SCAN_RADIUS_LABEL_DY = UNLIMITED_DY + 28;
+	/** Offset of the scan-radius slider (right below its label). */
+	private static final int SCAN_RADIUS_SLIDER_DY = SCAN_RADIUS_LABEL_DY + 10;
+	/** Offset of the "Selected: X blocks, Y entities" status row. */
+	private static final int SELECTED_STATUS_DY = SCAN_RADIUS_SLIDER_DY + 22;
 
 	private int panelX;
 	private int panelY;
@@ -94,6 +98,7 @@ public class SearchScreen extends Screen {
 
 	private EditBox searchBox;
 	private LimitSlider limitSlider;
+	private ScanRadiusSlider scanRadiusSlider;
 
 	private final List<Item> allBlocks = new ArrayList<>();
 	private final List<Item> allEntities = new ArrayList<>();
@@ -152,6 +157,11 @@ public class SearchScreen extends Screen {
 				W - 24, 18, cfg.limit);
 		addRenderableWidget(limitSlider);
 
+		scanRadiusSlider = new ScanRadiusSlider(
+				panelX + 12, panelY + TITLE_H + TAB_H + SCAN_RADIUS_SLIDER_DY,
+				W - 24, 14, cfg.scanRadius);
+		addRenderableWidget(scanRadiusSlider);
+
 		refreshFilter();
 		updateWidgetVisibility();
 	}
@@ -200,8 +210,11 @@ public class SearchScreen extends Screen {
 		boolean searchVisible = tab == Tab.BLOCKS || tab == Tab.ENTITIES;
 		searchBox.visible = searchVisible;
 		searchBox.active = searchVisible;
-		limitSlider.visible = tab == Tab.SETTINGS;
-		limitSlider.active = tab == Tab.SETTINGS;
+		boolean settingsVisible = tab == Tab.SETTINGS;
+		limitSlider.visible = settingsVisible;
+		limitSlider.active = settingsVisible;
+		scanRadiusSlider.visible = settingsVisible;
+		scanRadiusSlider.active = settingsVisible;
 	}
 
 	private void movePanel(int dx, int dy) {
@@ -211,6 +224,8 @@ public class SearchScreen extends Screen {
 		searchBox.setY(panelY + TITLE_H + TAB_H + 4);
 		limitSlider.setX(panelX + 12);
 		limitSlider.setY(panelY + TITLE_H + TAB_H + SLIDER_DY);
+		scanRadiusSlider.setX(panelX + 12);
+		scanRadiusSlider.setY(panelY + TITLE_H + TAB_H + SCAN_RADIUS_SLIDER_DY);
 	}
 
 	@Override
@@ -287,12 +302,13 @@ public class SearchScreen extends Screen {
 		int sw = this.font.width(s);
 		g.drawString(this.font, s, ubx + (ubw - sw) / 2, uby + 4, TEXT_PRIMARY, false);
 
-		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
+		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_LABEL_DY;
 		g.drawString(this.font, "Scan radius: " + cfg.scanRadius + " chunks",
 				cx, hy, TEXT_PRIMARY, false);
+		// Slider itself is rendered by addRenderableWidget at SCAN_RADIUS_SLIDER_DY.
 		g.drawString(this.font, "Selected: " + cfg.selectedBlocks.size() + " blocks, "
 						+ cfg.selectedEntities.size() + " entities",
-				cx, hy + 12, TEXT_SECONDARY, false);
+				cx, panelY + TITLE_H + TAB_H + SELECTED_STATUS_DY, TEXT_SECONDARY, false);
 	}
 
 	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
@@ -560,18 +576,7 @@ public class SearchScreen extends Screen {
 			ConfigManager.save();
 			return true;
 		}
-		int hy = panelY + TITLE_H + TAB_H + SCAN_RADIUS_DY;
-		if (inside(mx, my, cx, hy, W - 24, 10)) {
-			int[] cycle = {4, 6, 8, 10, 12, 16};
-			int cur = cfg.scanRadius;
-			int idx = 0;
-			for (int i = 0; i < cycle.length; i++) {
-				if (cycle[i] == cur) { idx = i; break; }
-			}
-			cfg.scanRadius = cycle[(idx + 1) % cycle.length];
-			ConfigManager.save();
-			return true;
-		}
+		// Scan radius is now driven by ScanRadiusSlider — no click handling here.
 		return false;
 	}
 
@@ -712,6 +717,41 @@ public class SearchScreen extends Screen {
 
 	private static boolean inside(int mx, int my, int x, int y, int w, int h) {
 		return mx >= x && mx < x + w && my >= y && my < y + h;
+	}
+
+	/** Slider 1..16 controlling SearchConfig.scanRadius (chunks).
+	 *  Same shape as LimitSlider but writes scanRadius and has no "unlimited". */
+	private static class ScanRadiusSlider extends AbstractSliderButton {
+		private static final int MIN_CHUNKS = 1;
+		private static final int MAX_CHUNKS = 16;
+
+		ScanRadiusSlider(int x, int y, int width, int height, int currentChunks) {
+			super(x, y, width, height, Component.literal("Chunks"),
+					toSlider(currentChunks));
+			updateMessage();
+		}
+
+		private static double toSlider(int v) {
+			int c = Math.max(MIN_CHUNKS, Math.min(MAX_CHUNKS, v));
+			return (c - MIN_CHUNKS) / (double) (MAX_CHUNKS - MIN_CHUNKS);
+		}
+
+		private static int fromSlider(double s) {
+			int c = (int) Math.round(MIN_CHUNKS + s * (MAX_CHUNKS - MIN_CHUNKS));
+			return Math.max(MIN_CHUNKS, Math.min(MAX_CHUNKS, c));
+		}
+
+		@Override
+		protected void updateMessage() {
+			this.setMessage(Component.literal("Chunks: " + fromSlider(this.value)));
+		}
+
+		@Override
+		protected void applyValue() {
+			SearchConfig cfg = ConfigManager.get();
+			cfg.scanRadius = fromSlider(this.value);
+			ConfigManager.save();
+		}
 	}
 
 	/** Slider 1..1000 controlling SearchConfig.limit. Disabled while limit==-1. */
