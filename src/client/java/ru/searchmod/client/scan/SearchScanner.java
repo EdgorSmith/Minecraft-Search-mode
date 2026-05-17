@@ -125,7 +125,7 @@ public final class SearchScanner {
 			if (rl == null) continue;
 			Block b = BuiltInRegistries.BLOCK.getValue(rl);
 			if (b != null && b != net.minecraft.world.level.block.Blocks.AIR) {
-				selectedBlockMap.put(b, colorForId(id));
+				selectedBlockMap.put(b, colorFor(id, cfg.blockColorOverrides));
 			}
 		}
 		Set<String> selectedEntityIds = new HashSet<>(cfg.selectedEntities);
@@ -216,6 +216,7 @@ public final class SearchScanner {
 			int entityCap = job.limit > 0 ? job.limit : ABSOLUTE_HARD_CAP;
 			PriorityQueue<EntityHeapEntry> heap = new PriorityQueue<>(
 					Comparator.comparingDouble((EntityHeapEntry e) -> e.distSq).reversed());
+			SearchConfig cfg = ConfigManager.get();
 			for (Entity e : job.entities) {
 				if (e == null || !e.isAlive()) continue;
 				ResourceLocation typeId = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType());
@@ -224,10 +225,10 @@ public final class SearchScanner {
 				if (!job.selectedEntities.contains(id)) continue;
 				double d = e.distanceToSqr(eyeX, eyeY, eyeZ);
 				if (heap.size() < entityCap) {
-					float[] col = colorForId(id);
+					float[] col = colorFor(id, cfg.entityColorOverrides);
 					heap.offer(new EntityHeapEntry(new ScanResult.EntityTarget(e, col[0], col[1], col[2]), d));
 				} else if (d < heap.peek().distSq) {
-					float[] col = colorForId(id);
+					float[] col = colorFor(id, cfg.entityColorOverrides);
 					heap.poll();
 					heap.offer(new EntityHeapEntry(new ScanResult.EntityTarget(e, col[0], col[1], col[2]), d));
 				}
@@ -357,11 +358,49 @@ public final class SearchScanner {
 		return dx * dx + dy * dy + dz * dz;
 	}
 
-	/** Deterministic per-id color (HSV from hash). */
+	/** Per-id HSV color cache. The HSV → RGB conversion is deterministic, so once
+	 *  we've computed the triple for an id we can reuse the same array forever.
+	 *  Callers must treat the returned array as immutable; nothing on the scan path
+	 *  mutates it (we only ever read {@code col[0..2]} into BlockTarget/EntityTarget
+	 *  primitive fields). This is the bug-5 FPS fix — without the cache the scanner
+	 *  allocated a fresh {@code new float[3]} per entity per scan, which for big
+	 *  mob farms is hundreds of allocations per second on the off-thread executor. */
+	private static final java.util.concurrent.ConcurrentHashMap<String, float[]> COLOR_CACHE =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	/** Deterministic per-id color (HSV from hash). Cached — the returned array is
+	 *  reused across calls for the same id. */
 	public static float[] colorForId(String id) {
+		float[] cached = COLOR_CACHE.get(id);
+		if (cached != null) return cached;
 		int hash = id.hashCode();
 		float hue = ((hash & 0xFFFF) / (float) 0xFFFF);
-		return hsvToRgb(hue, 0.85f, 1.0f);
+		float[] col = hsvToRgb(hue, 0.85f, 1.0f);
+		COLOR_CACHE.put(id, col);
+		return col;
+	}
+
+	/**
+	 * Color for an id taking the per-id override map into account. Returns the
+	 * override (24-bit RGB) decoded to a float triplet when present, falling back
+	 * to {@link #colorForId} otherwise. The result is the same shape as
+	 * {@link #colorForId} so callers can treat both paths identically.
+	 *
+	 * <p>The override branch decodes a fresh float triplet because the override
+	 * value can change at any time (the user clicks a swatch and we mutate the
+	 * map). Callers that retain the returned array must NOT mutate it.
+	 */
+	public static float[] colorFor(String id, java.util.Map<String, Integer> overrides) {
+		if (overrides != null) {
+			Integer rgb = overrides.get(id);
+			if (rgb != null) {
+				float r = ((rgb >> 16) & 0xFF) / 255.0f;
+				float g = ((rgb >> 8) & 0xFF) / 255.0f;
+				float b = (rgb & 0xFF) / 255.0f;
+				return new float[]{r, g, b};
+			}
+		}
+		return colorForId(id);
 	}
 
 	private static float[] hsvToRgb(float h, float s, float v) {

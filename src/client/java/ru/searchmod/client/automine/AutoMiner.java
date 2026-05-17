@@ -9,8 +9,10 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.tags.ItemTags;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -19,6 +21,8 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
@@ -195,6 +199,18 @@ public final class AutoMiner {
 	 *  this the autominer can flap between two near-equal directions every tick and
 	 *  visually run "back and forth". Reset on target change. */
 	private static Direction lastWalkDir = null;
+	/** Tick (exclusive) until which the walker is locked onto {@link #gapJumpLockedDir}
+	 *  after committing to a 1-block-gap jump. Prevents the cardinal from flipping
+	 *  mid-air when the player straddles the gap edge and {@code player.blockPosition()}
+	 *  briefly resolves to the wrong side — that's the "ходит туда сюда" oscillation
+	 *  the user reported after the first round of bug-3 fixes. */
+	private static int gapJumpLockedUntilTick = 0;
+	/** Cardinal direction locked in by the most recent gap-jump commit. Cleared
+	 *  automatically once {@link #gapJumpLockedUntilTick} expires. */
+	private static Direction gapJumpLockedDir = null;
+	/** Window (ticks) the gap-jump lock stays active for. ~1s @ 20tps — long
+	 *  enough to cover the full jump arc plus a couple of landing ticks. */
+	private static final int GAP_JUMP_LOCK_TICKS = 20;
 	/** Set by {@link #computeMiningStep} when BFS found a walkable air route to the
 	 *  target. {@link #walkTowardTarget} consumes this so the walker actually follows
 	 *  the BFS path instead of using {@link #bestForwardDir} (which only knows
@@ -699,6 +715,10 @@ public final class AutoMiner {
 
 		Deque<BfsNode> queue = new ArrayDeque<>();
 		Set<BlockPos> visited = new HashSet<>();
+		// The start node is exempt from canStandAt() — the player is already
+		// standing there. Without this, BFS would refuse to expand at all if the
+		// player's current spot was flagged unsafe by canStandAt (e.g. close to
+		// lava they're already adjacent to, or on a 1-wide ledge).
 		queue.add(new BfsNode(start, null));
 		visited.add(start);
 
@@ -730,6 +750,23 @@ public final class AutoMiner {
 				if (canStandAt(level, downNext)) {
 					Direction firstStep = node.firstStep != null ? node.firstStep : d;
 					queue.add(new BfsNode(downNext, firstStep));
+					continue;
+				}
+				// 1-block gap jump — feet level air, no floor, but the next-next
+				// block at the same Y is a valid landing. This is the bug-3 fix:
+				// previously BFS would either step DOWN into a 1-block-deep hole
+				// (and the walker would get stuck at the edge because it can't
+				// climb back out the same tick) or skip the route entirely. With
+				// the gap-jump rule, the path leaps over the 1-wide hole instead.
+				BlockPos jumpLand = node.pos.relative(d, 2);
+				BlockState midFeet = level.getBlockState(next);
+				BlockState midHead = level.getBlockState(next.above());
+				if (isPassable(midFeet, level, next) && isPassable(midHead, level, next.above())
+						&& !isLava(midFeet) && !isLava(midHead)
+						&& canStandAt(level, jumpLand)) {
+					visited.add(jumpLand);
+					Direction firstStep = node.firstStep != null ? node.firstStep : d;
+					queue.add(new BfsNode(jumpLand, firstStep));
 				}
 			}
 		}
@@ -740,22 +777,60 @@ public final class AutoMiner {
 
 	/**
 	 * True if a player standing at {@code feet} (block coords) would fit:
-	 * feet air, head air, ground supports.
+	 * feet air, head air, ground supports, and no lava in any of the 6 cardinal
+	 * neighbours. The neighbour-lava check is the bug-2 fix — without it, BFS would
+	 * happily snake along a 1-block-wide ridge with lava on either side and one tick
+	 * of mis-stepping would drop the player in. {@link #canStandAtPermissive} skips
+	 * the neighbour-lava check and is used for "we're already there, just don't
+	 * step OFF" decisions.
 	 */
 	private static boolean canStandAt(ClientLevel level, BlockPos feet) {
+		if (!canStandAtPermissive(level, feet)) return false;
+		// Neighbour-lava check: reject the position if any of the 4 horizontal
+		// neighbours OR the ground block itself is lava. Stops BFS from suggesting
+		// "walk along the lava lake shoreline" — the autominer routinely overshoots
+		// by half a block, which drowns the player.
+		try {
+			BlockPos.MutableBlockPos cur = new BlockPos.MutableBlockPos();
+			for (Direction d : HORIZONTAL) {
+				cur.set(feet.getX() + d.getStepX(), feet.getY(), feet.getZ() + d.getStepZ());
+				if (isLava(level.getBlockState(cur))) return false;
+				cur.set(feet.getX() + d.getStepX(), feet.getY() - 1, feet.getZ() + d.getStepZ());
+				if (isLava(level.getBlockState(cur))) return false;
+			}
+			cur.set(feet.getX(), feet.getY() - 1, feet.getZ());
+			if (isLava(level.getBlockState(cur))) return false;
+		} catch (Throwable t) {
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Variant of {@link #canStandAt} that does not check neighbouring lava; used
+	 * when we only care whether the player physically fits, not whether the spot
+	 * is "safe-enough for BFS". Also rejects positions over a deep drop — anything
+	 * more than {@code safeFall+1} blocks would just kill the player.
+	 */
+	private static boolean canStandAtPermissive(ClientLevel level, BlockPos feet) {
 		try {
 			BlockState f = level.getBlockState(feet);
 			BlockState h = level.getBlockState(feet.above());
 			if (!isPassable(f, level, feet)) return false;
 			if (!isPassable(h, level, feet.above())) return false;
-			// Don't path into lava — even if it's technically "passable" for the player
-			// being able to step through, it's a fast death.
 			if (isLava(f) || isLava(h)) return false;
 			BlockState ground = level.getBlockState(feet.below());
 			if (!isObstacle(ground, level, feet.below())) {
-				// No ground directly below; allow if there's solid within 2 (small drop OK).
+				// No ground directly below; allow if there's solid within 2 (small
+				// drop OK), otherwise reject. The previous version only checked
+				// 1 block below the no-ground case, which would happily path off a
+				// 3-block ledge.
 				BlockState g2 = level.getBlockState(feet.below(2));
 				if (!isObstacle(g2, level, feet.below(2))) return false;
+				// Reject lava below directly — drop-1 onto lava is still death.
+				if (isLava(g2)) return false;
+			} else if (isLava(ground)) {
+				return false;
 			}
 			return true;
 		} catch (Throwable t) {
@@ -885,14 +960,27 @@ public final class AutoMiner {
 	 *  / step). Refuses to walk into lava or off cliffs taller than safeFallBlocks. */
 	private static void walkTowardTarget(LocalPlayer player, ClientLevel level,
 										  BlockPos target, MultiPlayerGameMode gm, SearchConfig cfg) {
+		// Gap-jump lock: while a recent gap commit is still in flight, force the
+		// walker to keep moving the SAME direction it committed to. Without this
+		// the player's blockPosition() can briefly resolve to the wrong side of the
+		// gap mid-jump, BFS recomputes "go back", cardinal flips, and the bot
+		// visually walks back-and-forth at the edge of the hole. Locking the
+		// cardinal for GAP_JUMP_LOCK_TICKS gives the jump arc time to complete.
+		boolean gapLocked = gapJumpLockedDir != null && tickCounter < gapJumpLockedUntilTick;
+		if (gapJumpLockedDir != null && tickCounter >= gapJumpLockedUntilTick) {
+			gapJumpLockedDir = null;
+		}
+
 		// If BFS just found an air route to the target, follow ITS first step —
 		// not "toward target as the crow flies". Without this, a path that bends
 		// around a wall makes the walker walk straight into the wall and either
 		// stall there or start punching through it ("digging random unnecessary
 		// blocks at the corner").
-		Direction cardinal = pendingBfsWalkDir != null
-				? pendingBfsWalkDir
-				: bestForwardDir(level, player, target);
+		Direction cardinal = gapLocked
+				? gapJumpLockedDir
+				: (pendingBfsWalkDir != null
+						? pendingBfsWalkDir
+						: bestForwardDir(level, player, target));
 		lastWalkDir = cardinal;
 		float wantYaw = cardinalYaw(cardinal);
 		applyHumanRotation(player, wantYaw, 0f, cfg);
@@ -900,16 +988,43 @@ public final class AutoMiner {
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
 		boolean canWalk = Math.abs(yawErr) <= WALK_AIM_DEG;
 		boolean blocked = canWalk && isBlockedAhead(level, player);
+		// 1-block gap detection: if there's a hole in the floor directly ahead but
+		// a landing spot one block further, jump over it. Bug-3 fix at the walker
+		// level — even when BFS isn't driving (no path computed yet), the manual
+		// walker now clears a 1-wide hole instead of stalling at the edge.
+		boolean grounded = isGrounded(player);
+		boolean gapAhead = canWalk && grounded && hasGapAhead(level, player, cardinal);
+		// Committing to a new gap jump → snapshot the direction so the next
+		// GAP_JUMP_LOCK_TICKS ticks are immune to mid-air cardinal flips.
+		if (gapAhead) {
+			gapJumpLockedDir = cardinal;
+			gapJumpLockedUntilTick = tickCounter + GAP_JUMP_LOCK_TICKS;
+		}
 
 		boolean dangerous = cfg.autoMineAvoidHazards && canWalk
 				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		// If we have a gap to jump and the "danger" we detected is just that 1-block
+		// hole (landing is fine), don't bail out — let the jump fire. Without this
+		// override, isStepDangerous flagged the hole and we entered HAZARD state.
+		// Same logic if we're mid-gap-jump-lock: trust the prior gap-detection
+		// decision so a mid-air isStepDangerous reading doesn't yank us back.
+		if (gapAhead || gapLocked) dangerous = false;
 		if (dangerous) {
 			if (hazardChatCooldown == 0) {
 				player.displayClientMessage(
-						Component.literal("[AutoMiner] Path blocked by lava / fall"),
+						Component.literal("[AutoMiner] Path blocked by lava / fall — trying another ore"),
 						true);
 				hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 			}
+			// "Продолжение копки через другой путь": blacklist this ore for the
+			// configured cooldown so selectTarget picks a different one on the
+			// next tick. Without this we'd keep banging into the same lava lake
+			// every tick forever — the user has to manually move the player to
+			// unstick the autominer. Picking a different ore is "find another
+			// route" by way of finding a different goal.
+			int cooldown = Math.max(40, cfg.autoMineTargetCooldownTicks);
+			blacklist.put(target, tickCounter + cooldown);
+			clearActiveTarget();
 			pendingInput = new Input(
 					false, false, false, false,
 					false,
@@ -925,14 +1040,27 @@ public final class AutoMiner {
 
 		// Sprint when canWalk & target is far horizontally (>= 4 blocks) to reach the
 		// ore quicker; otherwise plain walk so we don't overshoot into a wall we just
-		// punched through.
-		boolean sprint = canWalk && shouldSprint(player, target);
+		// punched through. The speed preset can force sprint at the high end (4) or
+		// suppress sprint entirely at the low end (0).
+		//
+		// Exception: a 1-block gap requires sprint+jump for reliable clearance —
+		// a plain walking jump barely reaches the far edge and the player often
+		// slips back into the hole. So when gapAhead is true (or we're inside the
+		// post-commit lock window) force sprint regardless of preset.
+		boolean sprint = canWalk && (shouldSprint(player, target) || forceSprintBySpeedPreset(cfg))
+				&& !suppressSprintBySpeedPreset(cfg);
+		if (gapAhead || gapLocked) sprint = canWalk;
+		// Only fire the jump key when actually on the ground — otherwise we either
+		// waste the press (vanilla ignores jump while airborne) or, worse, queue
+		// it for the next ground tick and end up double-jumping right after
+		// landing, which looks like the bot is "hopping in place".
+		boolean wantJump = (blocked && grounded) || gapAhead;
 		pendingInput = new Input(
 				/* forward */ canWalk,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
-				/* jump */ blocked,
+				/* jump */ wantJump,
 				/* shift */ false,
 				/* sprint */ sprint);
 
@@ -942,11 +1070,109 @@ public final class AutoMiner {
 		}
 	}
 
+	/** Safe wrapper around {@code player.onGround()}; defensive against unexpected
+	 *  state lookups in case the player reference is in a weird transition state. */
+	private static boolean isGrounded(LocalPlayer player) {
+		try {
+			return player.onGround();
+		} catch (Throwable t) {
+			return true; // pessimistic: treat as on-ground so jump still fires
+		}
+	}
+
 	/** Worth sprinting if the (horizontal) distance to the target is at least 4 blocks. */
 	private static boolean shouldSprint(LocalPlayer player, BlockPos target) {
 		double dx = target.getX() + 0.5 - player.getX();
 		double dz = target.getZ() + 0.5 - player.getZ();
 		return (dx * dx + dz * dz) >= 16.0;
+	}
+
+	/**
+	 * True if there's a 1-block hole directly ahead but a valid landing spot one
+	 * block further in the same cardinal. Used by {@link #walkTowardTarget} to
+	 * fire a jump when the player would otherwise stall at the edge of a 1-wide
+	 * hole that they could trivially leap.
+	 */
+	private static boolean hasGapAhead(ClientLevel level, LocalPlayer player, Direction cardinal) {
+		try {
+			BlockPos feet = player.blockPosition();
+			BlockPos next = feet.relative(cardinal);
+			BlockPos land = feet.relative(cardinal, 2);
+			BlockState nextFeet = level.getBlockState(next);
+			BlockState nextHead = level.getBlockState(next.above());
+			BlockState nextFloor = level.getBlockState(next.below());
+			// "Hole" = feet-level passable AND head-level passable AND no floor
+			// directly below feet ahead. Landing must be a real walkable position
+			// at the same Y as the player.
+			if (!isPassable(nextFeet, level, next)) return false;
+			if (!isPassable(nextHead, level, next.above())) return false;
+			if (isLava(nextFeet) || isLava(nextHead) || isLava(nextFloor)) return false;
+			if (isObstacle(nextFloor, level, next.below())) return false; // not a hole, it's flat
+			BlockState landFeet = level.getBlockState(land);
+			BlockState landHead = level.getBlockState(land.above());
+			BlockState landFloor = level.getBlockState(land.below());
+			if (!isPassable(landFeet, level, land)) return false;
+			if (!isPassable(landHead, level, land.above())) return false;
+			if (isLava(landFeet) || isLava(landHead) || isLava(landFloor)) return false;
+			return isObstacle(landFloor, level, land.below());
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/* ===== speed presets ===== */
+
+	/**
+	 * Map {@link SearchConfig#autoMineSpeedPreset} (0..4) to a yaw-speed multiplier
+	 * that overrides the configured {@code autoMineYawSpeed}. Used by
+	 * {@link #applyHumanRotation} so the camera rotates slower at preset 0 and
+	 * markedly faster at preset 4 without the user having to fiddle with the
+	 * fine-tuning slider.
+	 */
+	private static float speedPresetYaw(SearchConfig cfg) {
+		int p = clamp01234(cfg.autoMineSpeedPreset);
+		float base = Math.max(0.5f, cfg.autoMineYawSpeed);
+		return switch (p) {
+			case 0 -> base * 0.35f;   // very slow camera
+			case 1 -> base * 0.65f;
+			case 2 -> base;            // normal
+			case 3 -> base * 1.6f;
+			case 4 -> base * 2.6f;     // very fast
+			default -> base;
+		};
+	}
+
+	/** True if the speed preset is high enough that we want to sprint even at short distance. */
+	private static boolean forceSprintBySpeedPreset(SearchConfig cfg) {
+		return clamp01234(cfg.autoMineSpeedPreset) >= 4;
+	}
+
+	/** True if the speed preset is so low we don't want to sprint at all. */
+	private static boolean suppressSprintBySpeedPreset(SearchConfig cfg) {
+		return clamp01234(cfg.autoMineSpeedPreset) <= 0;
+	}
+
+	/**
+	 * Map the speed preset to a swing period — at preset 4 we swing every tick
+	 * (looks more frantic), at preset 0 only every 12 ticks. Used by
+	 * {@link #swingIfDue}.
+	 */
+	private static int speedPresetSwingPeriod(SearchConfig cfg) {
+		int p = clamp01234(cfg.autoMineSpeedPreset);
+		return switch (p) {
+			case 0 -> 12;
+			case 1 -> 8;
+			case 2 -> SWING_PERIOD_TICKS; // 6 — vanilla feel
+			case 3 -> 3;
+			case 4 -> 1;
+			default -> SWING_PERIOD_TICKS;
+		};
+	}
+
+	private static int clamp01234(int v) {
+		if (v < 0) return 0;
+		if (v > 4) return 4;
+		return v;
 	}
 
 	/** Aim at the given block and call continueDestroyBlock until it breaks. */
@@ -1036,6 +1262,14 @@ public final class AutoMiner {
 			return;
 		}
 
+		// Per-block tool: pick the right tool class for the specific block (pickaxe
+		// for ores, axe for wood, shovel for dirt, etc.). When the player hasn't
+		// enabled the per-block mode this no-ops; when the right tool isn't found
+		// we fall back to whatever pickaxe is available, then bare hands.
+		if (cfg.autoMineAutoSwapPick) {
+			trySwapToToolFor(player, live, cfg);
+		}
+
 		if (miningTarget == null || !miningTarget.equals(pos)) {
 			gm.startDestroyBlock(pos, face);
 			miningTarget = pos;
@@ -1058,7 +1292,8 @@ public final class AutoMiner {
 	 */
 	private static void swingIfDue(LocalPlayer player, SearchConfig cfg, boolean force) {
 		if (!cfg.autoMineSwingAnimation) return;
-		if (!force && tickCounter - lastSwingTick < SWING_PERIOD_TICKS) return;
+		int period = Math.max(1, speedPresetSwingPeriod(cfg));
+		if (!force && tickCounter - lastSwingTick < period) return;
 		try {
 			player.swing(InteractionHand.MAIN_HAND);
 			lastSwingTick = tickCounter;
@@ -1299,29 +1534,149 @@ public final class AutoMiner {
 
 	/* ===== helpers ===== */
 
-	/** Try to switch the selected hotbar slot to a pickaxe. Returns true on success. */
+	/**
+	 * Try to switch the selected hotbar slot to a pickaxe. Returns true on success.
+	 *
+	 * <p>When {@code cfg.autoMineUseFullInventory} is on, this also looks in the
+	 * main inventory (slots 9..35) and swaps the best pickaxe into the currently
+	 * selected hotbar slot via a regular SWAP container click — exactly what
+	 * vanilla emits when the player presses a number key while hovering an
+	 * inventory slot in the player inventory screen. The previous held item ends
+	 * up in the source inv slot, so nothing is lost.
+	 */
 	private static boolean trySwapToPickaxe(LocalPlayer player) {
+		return trySwapToTool(player, ItemTags.PICKAXES, ConfigManager.get().autoMineUseFullInventory);
+	}
+
+	/**
+	 * Search for the best stack matching {@code tag} in the hotbar (always) and
+	 * optionally in the main inventory (slots 9..35). If the best match is already
+	 * in the hotbar, switch to that slot. If it's in the main inventory, swap it
+	 * into the currently selected hotbar slot using a SWAP container click. Returns
+	 * true when a matching stack is selected after this call.
+	 */
+	private static boolean trySwapToTool(LocalPlayer player, TagKey<Item> tag, boolean searchFullInventory) {
 		Inventory inv = player.getInventory();
 		int currentSlot = inv.getSelectedSlot();
-		// Prefer pickaxes with the most remaining durability — keeps the player
-		// from cycling through a broken stack on every tick.
+		// Already holding a matching tool — no swap needed.
+		ItemStack held = inv.getItem(currentSlot);
+		if (held != null && !held.isEmpty() && held.is(tag)) return true;
+
 		int bestSlot = -1;
 		int bestRemaining = -1;
+		// Hotbar first: cheaper to select than to swap.
 		for (int i = 0; i < 9; i++) {
 			ItemStack s = inv.getItem(i);
 			if (s == null || s.isEmpty()) continue;
-			if (!s.is(ItemTags.PICKAXES)) continue;
-			int max = s.getMaxDamage();
-			int dmg = s.getDamageValue();
-			int remaining = max > 0 ? (max - dmg) : Integer.MAX_VALUE;
+			if (!s.is(tag)) continue;
+			int remaining = remainingDurability(s);
 			if (remaining > bestRemaining) {
 				bestRemaining = remaining;
 				bestSlot = i;
 			}
 		}
-		if (bestSlot < 0) return false;
-		if (bestSlot != currentSlot) selectHotbarSlot(player, bestSlot);
-		return true;
+		if (bestSlot >= 0) {
+			if (bestSlot != currentSlot) selectHotbarSlot(player, bestSlot);
+			return true;
+		}
+		// Hotbar miss — optionally look in the main inventory (slots 9..35).
+		if (!searchFullInventory) return false;
+		int bestInvSlot = -1;
+		int bestInvRemaining = -1;
+		for (int i = 9; i < 36; i++) {
+			ItemStack s = inv.getItem(i);
+			if (s == null || s.isEmpty()) continue;
+			if (!s.is(tag)) continue;
+			int remaining = remainingDurability(s);
+			if (remaining > bestInvRemaining) {
+				bestInvRemaining = remaining;
+				bestInvSlot = i;
+			}
+		}
+		if (bestInvSlot < 0) return false;
+		return swapInventorySlotIntoHotbar(player, bestInvSlot, currentSlot);
+	}
+
+	/** Remaining durability for {@code s}, treating "no max damage" as +infinity. */
+	private static int remainingDurability(ItemStack s) {
+		int max = s.getMaxDamage();
+		int dmg = s.getDamageValue();
+		return max > 0 ? (max - dmg) : Integer.MAX_VALUE;
+	}
+
+	/**
+	 * Swap the stack at main-inventory slot {@code invSlot} with the stack at hotbar
+	 * slot {@code hotbarSlot}. Uses the same SWAP container click vanilla emits
+	 * when the player presses a number key while pointing at an inventory slot in
+	 * the player-inventory screen. Returns true on success, false if the click
+	 * couldn't be sent (no game-mode handler / network).
+	 */
+	private static boolean swapInventorySlotIntoHotbar(LocalPlayer player, int invSlot, int hotbarSlot) {
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc == null || mc.gameMode == null || player.inventoryMenu == null) return false;
+			mc.gameMode.handleInventoryMouseClick(
+					player.inventoryMenu.containerId,
+					invSlot,           // slot in inventory menu — main inv 9..35 maps 1:1
+					hotbarSlot,        // button index = hotbar slot 0..8
+					ClickType.SWAP,
+					player);
+			// The tool is now in the hotbarSlot; make sure that's the active slot.
+			if (hotbarSlot != player.getInventory().getSelectedSlot()) {
+				selectHotbarSlot(player, hotbarSlot);
+			}
+			return true;
+		} catch (Throwable t) {
+			SearchMod.LOGGER.debug("inventory swap failed", t);
+			return false;
+		}
+	}
+
+	/**
+	 * Pick the best matching tool for a given block: pickaxe for mineral/stone,
+	 * axe for wood/leaves, shovel for dirt/sand/snow, shears for cobweb/leaves
+	 * (when shears are present), otherwise fall back to whatever pickaxe is
+	 * available. Returns true if the held item is now appropriate (or no better
+	 * tool exists — we still mine bare-handed in that case rather than refuse).
+	 */
+	private static boolean trySwapToToolFor(LocalPlayer player, BlockState st, SearchConfig cfg) {
+		boolean fullInv = cfg.autoMineUseFullInventory;
+		if (!cfg.autoMinePerBlockTool) {
+			return trySwapToTool(player, ItemTags.PICKAXES, fullInv);
+		}
+		try {
+			// Shears for cobweb specifically — fastest mine, also drops the item.
+			if (st.is(BlockTags.WOOL) || isCobweb(st)) {
+				if (trySwapToTool(player, ItemTags.AXES, fullInv)) return true;
+			}
+			if (st.is(BlockTags.LEAVES)) {
+				if (trySwapToTool(player, ItemTags.HOES, fullInv)) return true;
+			}
+			if (st.is(BlockTags.MINEABLE_WITH_AXE)) {
+				if (trySwapToTool(player, ItemTags.AXES, fullInv)) return true;
+			}
+			if (st.is(BlockTags.MINEABLE_WITH_SHOVEL)) {
+				if (trySwapToTool(player, ItemTags.SHOVELS, fullInv)) return true;
+			}
+			if (st.is(BlockTags.MINEABLE_WITH_HOE)) {
+				if (trySwapToTool(player, ItemTags.HOES, fullInv)) return true;
+			}
+		} catch (Throwable t) {
+			// Tags lookup failed (resources reloading etc.) — fall back to pickaxe.
+		}
+		// Default: pickaxe. Covers MINEABLE_WITH_PICKAXE and anything we didn't
+		// have a tag for.
+		return trySwapToTool(player, ItemTags.PICKAXES, fullInv);
+	}
+
+	/** Best-effort cobweb test that does not require a specific block class import. */
+	private static boolean isCobweb(BlockState st) {
+		try {
+			return net.minecraft.core.registries.BuiltInRegistries.BLOCK
+					.getKey(st.getBlock()).toString().equals("minecraft:cobweb");
+		} catch (Throwable t) {
+			return false;
+		}
 	}
 
 	/**
@@ -1407,7 +1762,10 @@ public final class AutoMiner {
 	 * close — once on-target, the rotation freezes, so the camera no longer shakes.
 	 */
 	private static void applyHumanRotation(LocalPlayer player, float wantYaw, float wantPitch, SearchConfig cfg) {
-		float yawCap = Math.max(0.5f, cfg.autoMineYawSpeed);
+		// The speed preset (0..4) is the user-facing knob. The autoMineYawSpeed
+		// number stays as a fine-tuning override but the slider in the GUI
+		// effectively writes to the preset.
+		float yawCap = Math.max(0.5f, speedPresetYaw(cfg));
 		float pitchCap = Math.max(0.4f, yawCap * 0.7f);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());

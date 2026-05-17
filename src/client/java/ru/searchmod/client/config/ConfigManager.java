@@ -31,8 +31,10 @@ public final class ConfigManager {
 				String json = Files.readString(p);
 				SearchConfig c = GSON.fromJson(json, SearchConfig.class);
 				CONFIG = c != null ? c : SearchConfig.withDefaults();
-				if (CONFIG.selectedBlocks == null) CONFIG.selectedBlocks = new java.util.LinkedHashSet<>();
-				if (CONFIG.selectedEntities == null) CONFIG.selectedEntities = new java.util.LinkedHashSet<>();
+					if (CONFIG.selectedBlocks == null) CONFIG.selectedBlocks = new java.util.LinkedHashSet<>();
+					if (CONFIG.selectedEntities == null) CONFIG.selectedEntities = new java.util.LinkedHashSet<>();
+					if (CONFIG.blockColorOverrides == null) CONFIG.blockColorOverrides = new java.util.HashMap<>();
+					if (CONFIG.entityColorOverrides == null) CONFIG.entityColorOverrides = new java.util.HashMap<>();
 			} else {
 				CONFIG = SearchConfig.withDefaults();
 				save();

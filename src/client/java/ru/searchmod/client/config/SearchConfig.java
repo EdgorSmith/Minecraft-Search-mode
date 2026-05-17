@@ -1,6 +1,8 @@
 package ru.searchmod.client.config;
 
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -132,6 +134,39 @@ public class SearchConfig {
 	 * over to drops that bounced a few blocks away.
 	 */
 	public float autoMinePickupRadius = 6.0f;
+
+	/**
+	 * Speed preset for the AutoMiner. 0 = slowest (gentle camera, no sprint),
+	 * 4 = fastest (fast camera, always sprint). Drives {@code autoMineYawSpeed} and
+	 * sprint behavior — the dedicated yaw-speed field is kept as a fine-tuning
+	 * override but the slider in the GUI writes to this preset.
+	 */
+	public int autoMineSpeedPreset = 2;
+	/**
+	 * If true, the autominer will look at the entire player inventory (not just the
+	 * hotbar) for the right tool, and swap it into the hotbar when needed. The swap
+	 * uses the regular SWAP container click (same shape of packet vanilla sends when
+	 * the player presses a number key while hovering an inventory slot).
+	 */
+	public boolean autoMineUseFullInventory = true;
+	/**
+	 * If true, the autominer picks the right tool class (pickaxe for ores, axe for
+	 * wood, shovel for dirt-like, shears for leaves/cobweb) for each block instead
+	 * of always using a pickaxe.
+	 */
+	public boolean autoMinePerBlockTool = true;
+	/** UI: whether the "Auto Miner" sub-menu is expanded in the SETTINGS tab. */
+	public boolean autoMineMenuExpanded = false;
+
+	/* ===== Per-block / per-entity color overrides ===== */
+	/**
+	 * Per-block-id color override (24-bit RGB, 0xRRGGBB). Used by both the renderer
+	 * (tracers / outline boxes) and the GUI swatch. Empty = use the deterministic
+	 * per-id color from {@code SearchScanner.colorForId}.
+	 */
+	public Map<String, Integer> blockColorOverrides = new HashMap<>();
+	/** Per-entity-type-id color override (same format as {@link #blockColorOverrides}). */
+	public Map<String, Integer> entityColorOverrides = new HashMap<>();
 
 	public static SearchConfig withDefaults() {
 		SearchConfig c = new SearchConfig();
