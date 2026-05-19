@@ -136,6 +136,29 @@ public final class AutoMiner {
 	private static int pickupUntilTick = 0;
 	/** How long after a break we keep trying to collect drops (10s @ 20tps). */
 	private static final int PICKUP_WINDOW_TICKS = 200;
+	/** Best (smallest) squared distance seen to the active pickup drop. Used
+	 *  together with {@link #pickupBestDistTick} as a no-progress watchdog: if
+	 *  the bot fails to shrink the distance for {@link #PICKUP_NO_PROGRESS_TICKS},
+	 *  we abort the pickup window. Without this, an unreachable drop (sat in a
+	 *  1-tall pocket, in lava, etc.) would loop us for the full 10s window. */
+	private static double pickupBestDistSq = Double.MAX_VALUE;
+	private static int pickupBestDistTick = 0;
+	/** Pickup-progress watchdog timeout (3s @ 20tps). */
+	private static final int PICKUP_NO_PROGRESS_TICKS = 60;
+
+	/** Snapshot of {@link #miningTarget} for the mining-stuck timer. Reset whenever
+	 *  the actively-broken block changes (and whenever the block finally breaks). */
+	private static BlockPos miningStuckTracked = null;
+	/** Tick {@link #miningStuckTracked} was first set on the current block. */
+	private static int miningStartTick = 0;
+	/** Maximum ticks to keep swinging at a single block before blacklisting it
+	 *  and the active ore target. Without this, a wrong-tier pick (wood on
+	 *  deepslate, iron on ancient debris, …) keeps the autominer pinned to
+	 *  one block forever, because {@link #updateActiveTargetBookkeeping}
+	 *  treats {@code miningTarget != null} as "making progress". 15s is well
+	 *  past every legit slow-mine combo (diamond w/ wood ~3.7s) but short
+	 *  enough that the user notices the bot moving on. */
+	private static final int MINING_STUCK_TICKS = 300;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
 
@@ -299,17 +322,41 @@ public final class AutoMiner {
 		if (cfg.autoMinePickupItems && tickCounter < pickupUntilTick) {
 			ItemEntity drop = findNearestDrop(level, player, cfg.autoMinePickupRadius);
 			if (drop != null) {
-				// walkTowardEntity returns true while we're actively detouring; if it
-				// returns false the drop is unreachable (hazard / fall blocks our
-				// step) — abort the pickup window so we don't loop forever sneaking
-				// at the edge of a lava lake while a drop lingers in the lake.
-				boolean ok = walkTowardEntity(player, level, drop, cfg);
-				if (!ok) {
-					pickupUntilTick = 0;
-				} else {
-					state = State.PICKUP;
-					return;
+				// No-progress watchdog: track best (smallest) distance to the drop
+				// and bail if we don't shrink it for PICKUP_NO_PROGRESS_TICKS. This
+				// stops the bot from looping forever next to a drop that landed in
+				// an unreachable 1-tall pocket ("bot jumps but can't pick it up").
+				double distSq = drop.distanceToSqr(player);
+				if (distSq < pickupBestDistSq - 0.05) {
+					pickupBestDistSq = distSq;
+					pickupBestDistTick = tickCounter;
 				}
+				if (tickCounter - pickupBestDistTick > PICKUP_NO_PROGRESS_TICKS) {
+					pickupUntilTick = 0;
+					pickupBestDistSq = Double.MAX_VALUE;
+				} else {
+					// walkTowardEntity returns true while we're actively detouring; if it
+					// returns false the drop is unreachable (hazard / fall blocks our
+					// step) — try widening (mine the head obstacle to open a 2-tall
+					// passage into a 1-tall pocket) before giving up.
+					boolean ok = walkTowardEntity(player, level, drop, cfg);
+					if (ok) {
+						state = State.PICKUP;
+						return;
+					}
+					BlockPos obstacle = pickupHeadObstacle(player, level, drop, cfg);
+					if (obstacle != null) {
+						mineBlock(player, level, gm, obstacle, cfg);
+						return;
+					}
+					pickupUntilTick = 0;
+					pickupBestDistSq = Double.MAX_VALUE;
+				}
+			} else {
+				// No drop visible (maybe despawned or already picked up) — reset the
+				// watchdog so the *next* drop gets a fresh budget.
+				pickupBestDistSq = Double.MAX_VALUE;
+				pickupBestDistTick = tickCounter;
 			}
 		}
 
@@ -516,6 +563,14 @@ public final class AutoMiner {
 		double dz = player.getZ() - activeOreStartZ;
 		boolean movedFar = dx * dx + dy * dy + dz * dz >= 1.0;
 		boolean breakingBlock = miningTarget != null;
+		// …but only count breaking as progress if we haven't been swinging at the
+		// SAME block for an absurd amount of time. A wrong-tier pick on deepslate
+		// / ancient debris will keep miningTarget non-null forever; without this
+		// clause the stuck-budget never fires and the bot is frozen on one block.
+		boolean miningStuck = miningStuckTracked != null
+				&& miningStuckTracked.equals(miningTarget)
+				&& (tickCounter - miningStartTick) > MINING_STUCK_TICKS;
+		if (miningStuck) breakingBlock = false;
 		if (movedFar || breakingBlock) {
 			activeOreStartX = player.getX();
 			activeOreStartY = player.getY();
@@ -531,6 +586,12 @@ public final class AutoMiner {
 			// Blacklist this target and clear so selectTarget() picks something else next tick.
 			int cooldown = Math.max(40, cfg.autoMineTargetCooldownTicks);
 			blacklist.put(target, tickCounter + cooldown);
+			// Also blacklist the wall block we were stuck on if it's a different
+			// block from the target — otherwise mineStep will re-pick that same
+			// unbreakable wall on the next attempt and the bot gets stuck again.
+			if (miningStuckTracked != null && !miningStuckTracked.equals(target)) {
+				blacklist.put(miningStuckTracked.immutable(), tickCounter + cooldown);
+			}
 			clearActiveTarget();
 		}
 	}
@@ -626,6 +687,29 @@ public final class AutoMiner {
 			// the bot can try to walk around it instead.
 		}
 
+		// (1.5) Target directly above us (same XZ column) and not within reach.
+		// Without this branch, bestForwardDir gets dx=dz=0 and returns an
+		// arbitrary cardinal — the bot then walks side-to-side around the
+		// column ("крутится в стороны не может собрать блок") instead of
+		// digging up. Scan up from above-head until we find a breakable block
+		// within reach; that's the next step toward the target.
+		BlockPos feetForUp = player.blockPosition();
+		if (target.getX() == feetForUp.getX() && target.getZ() == feetForUp.getZ()
+				&& target.getY() > feetForUp.getY() + 1) {
+			int topDy = Math.min(target.getY() - feetForUp.getY(), (int) Math.floor(reach) + 1);
+			for (int dy = 2; dy <= topDy; dy++) {
+				BlockPos pos = feetForUp.above(dy);
+				BlockState st = level.getBlockState(pos);
+				if (isObstacle(st, level, pos)) {
+					if (canMine(st, level, pos)) {
+						pendingBfsWalkDir = null;
+						return pos;
+					}
+					break; // unbreakable ceiling — give up upward dig
+				}
+			}
+		}
+
 		// (2) Target out of reach (or blocked by an unbreakable obstacle within reach):
 		// look for a walkable air route. If one exists, walk it.
 		//
@@ -657,6 +741,21 @@ public final class AutoMiner {
 				// Air path exists — let the walker follow it. Stash the first step
 				// direction so walkTowardTarget uses it instead of bestForwardDir
 				// (which only knows "toward target" and would walk into a wall).
+				//
+				// Defensive: BFS uses integer BlockPos coords, walker uses float
+				// player coords. They normally agree, but mid-jump / partial-block
+				// player Y can make walker's isHeadBlockedAheadCardinal disagree
+				// with what canStandAt approved. Symptom: bot stands still next to
+				// a wall BFS thinks is walkable ("крутится у стены ниче не делает").
+				// If we can see a mineable head obstacle on the first BFS step,
+				// just mine it now and let walker pick up next tick.
+				BlockPos fwdFeet = player.blockPosition().relative(bfsDir);
+				BlockPos fwdHead = fwdFeet.above();
+				BlockState fwdHeadSt = level.getBlockState(fwdHead);
+				if (isObstacle(fwdHeadSt, level, fwdHead) && canMine(fwdHeadSt, level, fwdHead)) {
+					pendingBfsWalkDir = null;
+					return fwdHead;
+				}
 				pendingBfsWalkDir = bfsDir;
 				return null;
 			}
@@ -675,8 +774,8 @@ public final class AutoMiner {
 		// (4) Stair UP: target is at least 2 blocks above us.
 		//
 		// To climb a 1-block step we need:
-		//   - air at forwardFeet (head room after the jump)            ← currently forwardHead
-		//   - air at forwardHead+1 (head room after we stand on step)  ← above-head
+		//   - air at forwardHead (head room after the jump)            ← break headSt
+		//   - air at forwardHead+1 (head room after we stand on step)  ← break aboveHead
 		//   - SOLID at forwardFeet level (the step itself)             ← keep it!
 		//
 		// Bottom line: break headSt and above-head; do NOT break forwardFeet, then
@@ -687,36 +786,32 @@ public final class AutoMiner {
 			BlockState aboveHeadSt = level.getBlockState(aboveHead);
 			// Clear over-head first so the jump won't bonk our head.
 			if (isObstacle(aboveHeadSt, level, aboveHead) && canMine(aboveHeadSt, level, aboveHead)) {
+				pendingBfsWalkDir = null;
 				return aboveHead;
 			}
 			// Then forward-head (the head position after the jump).
 			if (isObstacle(headSt, level, forwardHead) && canMine(headSt, level, forwardHead)) {
+				pendingBfsWalkDir = null;
 				return forwardHead;
 			}
-			// Both clear AND forwardFeet is solid → walker will jump up. If
-			// forwardFeet is air (no step to jump onto) we have to fall through to
-			// the regular tunnel step which will dig forwardFeet so we can at
-			// least keep moving horizontally before the next climb attempt.
-			if (!isObstacle(feetSt, level, forwardFeet)) {
-				// No step to climb — go horizontally as much as possible, the
-				// scanner will keep the high target alive for another pass once
-				// we close in below it.
-				if (isObstacle(headSt, level, forwardHead) && canMine(headSt, level, forwardHead)) {
-					return forwardHead;
-				}
-				if (isObstacle(feetSt, level, forwardFeet) && canMine(feetSt, level, forwardFeet)) {
-					return forwardFeet;
-				}
-				return null;
+			// Both head columns clear. If forwardFeet is solid, walker will jump up.
+			// If forwardFeet is air, there's no step — fall through to the regular
+			// tunnel step (handles dig-forward at feet level so we can at least keep
+			// moving horizontally toward the column under the target, where the
+			// "directly above" branch (1.5) will take over and dig straight up).
+			if (isObstacle(feetSt, level, forwardFeet)) {
+				return null; // forwardFeet is solid step, both head columns clear → jump
 			}
-			return null; // forwardFeet is solid step, both head columns clear → jump
+			// else fall through to (5) regular tunnel
 		}
 
 		// (5) Regular tunnel — head first so we can stand up without bonking.
 		if (isObstacle(headSt, level, forwardHead) && canMine(headSt, level, forwardHead)) {
+			pendingBfsWalkDir = null;
 			return forwardHead;
 		}
 		if (isObstacle(feetSt, level, forwardFeet) && canMine(feetSt, level, forwardFeet)) {
+			pendingBfsWalkDir = null;
 			return forwardFeet;
 		}
 
@@ -727,6 +822,7 @@ public final class AutoMiner {
 			BlockPos belowFwd = forwardFeet.below();
 			BlockState belowSt = level.getBlockState(belowFwd);
 			if (isObstacle(belowSt, level, belowFwd) && canMine(belowSt, level, belowFwd)) {
+				pendingBfsWalkDir = null;
 				return belowFwd;
 			}
 		}
@@ -1066,6 +1162,23 @@ public final class AutoMiner {
 	 *  / step). Refuses to walk into lava or off cliffs taller than safeFallBlocks. */
 	private static void walkTowardTarget(LocalPlayer player, ClientLevel level,
 										  BlockPos target, MultiPlayerGameMode gm, SearchConfig cfg) {
+		// Target directly above (same XZ column): there's nothing to walk toward.
+		// computeMiningStep already tried digging up; if it failed (no obstacle in
+		// reach above), the target is on a floating block and we can't reach it
+		// without pillaring. Standing still here prevents the bot from oscillating
+		// NORTH/SOUTH around the column — the stuck-budget will eventually
+		// blacklist the unreachable target and selectTarget picks the next one.
+		BlockPos curBlockTop = player.blockPosition();
+		if (target.getX() == curBlockTop.getX() && target.getZ() == curBlockTop.getZ()
+				&& target.getY() > curBlockTop.getY() + 1) {
+			if (miningTarget != null) {
+				gm.stopDestroyBlock();
+				miningTarget = null;
+			}
+			pendingInput = Input.EMPTY;
+			return;
+		}
+
 		// Gap-jump lock: while a recent gap commit is still in flight, force the
 		// walker to keep moving the SAME direction it committed to. Without this
 		// the player's blockPosition() can briefly resolve to the wrong side of the
@@ -1344,7 +1457,16 @@ public final class AutoMiner {
 		Vec3 blockCenter = Vec3.atCenterOf(pos);
 		Direction face = pickFace(level, pos, eye);
 
-		float wantYaw = yawTo(eye, blockCenter);
+		// When the target is (nearly) directly above or below us, the horizontal
+		// vector eye→center collapses to ~0 and yawTo returns a wildly fluctuating
+		// angle each tick — the bot then spins yaw forever and never satisfies
+		// the AIM_OK_DEG gate ("крутится в стороны, не может собрать блок"). When
+		// looking straight up/down yaw is irrelevant for mining, so we just
+		// freeze it to the current player yaw and only rotate pitch.
+		double horizDx = blockCenter.x - eye.x;
+		double horizDz = blockCenter.z - eye.z;
+		boolean nearlyVertical = (horizDx * horizDx + horizDz * horizDz) < 0.16; // <0.4 blocks horiz
+		float wantYaw = nearlyVertical ? player.getYRot() : yawTo(eye, blockCenter);
 		float wantPitch = pitchTo(eye, blockCenter);
 		applyHumanRotation(player, wantYaw, wantPitch, cfg);
 
@@ -1410,6 +1532,7 @@ public final class AutoMiner {
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
 				miningTarget = null;
+				miningStuckTracked = null;
 			}
 			// If the freshly-air block IS the active ore target, drop it immediately
 			// so selectTarget picks a new one on the next tick instead of looping for
@@ -1423,6 +1546,10 @@ public final class AutoMiner {
 			// new ore. Lets the player actually collect what they just dug.
 			if (cfg.autoMinePickupItems) {
 				pickupUntilTick = tickCounter + PICKUP_WINDOW_TICKS;
+				// Fresh window — reset the no-progress watchdog so the very first
+				// distance reading on the new drop becomes the baseline.
+				pickupBestDistSq = Double.MAX_VALUE;
+				pickupBestDistTick = tickCounter;
 			}
 			if (cfg.autoMineHumanize) {
 				pauseTicksRemaining = RNG.nextInt(HUMANIZE_PAUSE_MAX_TICKS + 1);
@@ -1443,6 +1570,9 @@ public final class AutoMiner {
 			gm.startDestroyBlock(pos, face);
 			miningTarget = pos;
 			miningFace = face;
+			// Reset the mining-stuck timer whenever we switch blocks.
+			miningStuckTracked = pos.immutable();
+			miningStartTick = tickCounter;
 			swingIfDue(player, cfg, true);
 		} else {
 			gm.continueDestroyBlock(pos, face);
@@ -1519,6 +1649,45 @@ public final class AutoMiner {
 			}
 		}
 		return best;
+	}
+
+	/**
+	 * When {@link #walkTowardEntity} reports the drop is unreachable, check whether
+	 * a single mineable head-level block is in the way (the typical "1-tall pocket"
+	 * scenario: bot mined a wall block at floor level, the ore dropped into the
+	 * hole, but the block ABOVE the hole is still solid so the bot can't step in).
+	 * If so, return that head block so the caller can mine it and open a 2-tall
+	 * passage. Returns {@code null} when there's nothing helpful to dig (drop in
+	 * same column, no head obstacle, hazard ahead, or the obstacle is unbreakable).
+	 *
+	 * <p>Mines only the head block, never the feet block — digging the feet block
+	 * could create deeper holes that strand the bot below the floor.
+	 */
+	private static BlockPos pickupHeadObstacle(LocalPlayer player, ClientLevel level,
+											   Entity drop, SearchConfig cfg) {
+		double dx = drop.getX() - player.getX();
+		double dz = drop.getZ() - player.getZ();
+		// Drop is in our XZ column — nothing horizontal to mine. Vanilla pickup
+		// (~1.5 block radius) handles the same-column case automatically.
+		if (Math.abs(dx) < 0.6 && Math.abs(dz) < 0.6) return null;
+		Direction cardinal;
+		if (Math.abs(dx) > Math.abs(dz)) {
+			cardinal = dx > 0 ? Direction.EAST : Direction.WEST;
+		} else {
+			cardinal = dz > 0 ? Direction.SOUTH : Direction.NORTH;
+		}
+		// Don't break a block on the edge of lava etc. — the bot would step into
+		// the hazard the moment the path opens up.
+		if (cfg.autoMineAvoidHazards
+				&& isCardinalDangerous(level, player, cardinal, cfg.autoMineSafeFallBlocks)) {
+			return null;
+		}
+		BlockPos fwdHead = player.blockPosition().relative(cardinal).above();
+		BlockState headSt = level.getBlockState(fwdHead);
+		if (isObstacle(headSt, level, fwdHead) && canMine(headSt, level, fwdHead)) {
+			return fwdHead;
+		}
+		return null;
 	}
 
 	/**
