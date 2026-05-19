@@ -745,24 +745,10 @@ public class SearchScreen extends Screen {
 		g.fill(pickerCx - tw / 2 - 4, titleY - 2, pickerCx + tw / 2 + 4, titleY + 10, 0xCC000000);
 		g.drawString(this.font, title, pickerCx - tw / 2, titleY, TEXT_PRIMARY, false);
 
-		// AUTO button — clears the override and returns to the deterministic
-		// per-id color. Positioned below the wheel.
-		int btnW = 60, btnH = 16;
-		int btnX = pickerCx - btnW / 2;
-		int btnY = pickerCy + PICKER_RADIUS + 8;
-		boolean btnHover = inside(mx, my, btnX, btnY, btnW, btnH);
-		g.fill(btnX, btnY, btnX + btnW, btnY + btnH, btnHover ? 0xFF3060A0 : 0xFF202028);
-		g.fill(btnX, btnY, btnX + btnW, btnY + 1, 0xFF80A0E0);
-		g.fill(btnX, btnY + btnH - 1, btnX + btnW, btnY + btnH, 0xFF80A0E0);
-		g.fill(btnX, btnY, btnX + 1, btnY + btnH, 0xFF80A0E0);
-		g.fill(btnX + btnW - 1, btnY, btnX + btnW, btnY + btnH, 0xFF80A0E0);
-		int aw = this.font.width("AUTO");
-		g.drawString(this.font, "AUTO", btnX + (btnW - aw) / 2, btnY + 4, TEXT_PRIMARY, false);
-
-		// Hint text below the AUTO button.
+		// Hint text below the wheel.
 		String hint = "Click outside or press ESC to close";
 		int hw = this.font.width(hint);
-		int hy = btnY + btnH + 6;
+		int hy = pickerCy + PICKER_RADIUS + 8;
 		g.drawString(this.font, hint, pickerCx - hw / 2, hy, TEXT_SECONDARY, false);
 	}
 
@@ -810,20 +796,11 @@ public class SearchScreen extends Screen {
 		double mx = ev.x();
 		double my = ev.y();
 
-		// Picker is modal: while open it consumes ALL clicks. AUTO clears the
-		// override; clicking the wheel picks a color and starts a drag-pick;
-		// anything else (background, outside both wheel and AUTO) closes the
-		// picker so the user can dismiss it without ESC.
+		// Picker is modal: while open it consumes ALL clicks. Clicking the
+		// wheel picks a color and starts a drag-pick; anything else (background,
+		// outside the wheel) closes the picker so the user can dismiss it
+		// without ESC.
 		if (pickerTargetId != null) {
-			int btnW = 60, btnH = 16;
-			int btnX = pickerCx - btnW / 2;
-			int btnY = pickerCy + PICKER_RADIUS + 8;
-			if (inside((int) mx, (int) my, btnX, btnY, btnW, btnH)) {
-				if (pickerOverrides != null) pickerOverrides.remove(pickerTargetId);
-				ConfigManager.save();
-				closePicker();
-				return true;
-			}
 			if (applyPickerSample(mx, my)) {
 				pickerDragging = true;
 				return true;

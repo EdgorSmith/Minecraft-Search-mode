@@ -572,13 +572,15 @@ public final class AutoMiner {
 	/**
 	 * Decide which block the player should be breaking this tick. Logic in priority order:
 	 * <ol>
-	 *   <li>If we can reach the target through existing air passages (BFS), don't mine
-	 *       anything — let the walker step that way. Always tried FIRST so we never
-	 *       carve through a wall when an air path exists somewhere else in the world.</li>
-	 *   <li>If the ore target is in reach <em>and</em> a raycast from the eye reaches it
-	 *       without hitting a different block first, mine the ore directly.</li>
-	 *   <li>If the raycast hits a different (breakable) block first, mine that obstacle —
-	 *       only reached when BFS couldn't find an air path.</li>
+	 *   <li>If the ore target is in reach, raycast from the eye toward it: if the cast
+	 *       reaches the target with nothing in the way, mine the target; if it hits a
+	 *       (breakable) block first, mine that obstacle. Runs BEFORE BFS so that a
+	 *       1-2 block wall between the bot and a close ore is always punched through
+	 *       directly instead of taking a long air detour through the cave. User-visible
+	 *       fix: stops the "ходит влево-вправо на двух блоках" oscillation where BFS
+	 *       found a long air path round-trip and the first-step flipped each block.</li>
+	 *   <li>If the target is out of reach, BFS for a walkable air route; if one exists,
+	 *       walk it instead of breaking blocks.</li>
 	 *   <li>Stair UP if the target is at least 2 blocks above us: mine the forward
 	 *       head+over-head columns so we can jump up; keep the forward floor as the
 	 *       new step. Walker will jump.</li>
@@ -595,12 +597,37 @@ public final class AutoMiner {
 		double distSq = eye.distanceToSqr(targetCenter);
 		double reach = cfg.autoMineReach;
 
-		// (1) Existing-passage check — runs FIRST. If there's a walkable route from
-		// where we stand to within reach of the target through existing air, don't
-		// break anything; let the walker step that way. Putting this before the
-		// raycast-obstacle branch is the difference between "always punch through the
-		// nearest wall" and "prefer to walk around when you can". User-visible: stops
-		// the "digs random unnecessary blocks at intersections" behavior.
+		// (1) Within-reach direct mining: if the target is close enough to swing at
+		// and the LoS ray reaches it, mine it (or the breakable obstacle in the way).
+		// Runs BEFORE BFS so a thin wall between us and a close ore is always punched
+		// through directly instead of the bot walking a long air detour. When the
+		// obstacle is on the LoS ray its distance is <= distSq, so reach is sufficient.
+		if (distSq <= reach * reach) {
+			BlockHitResult hit;
+			try {
+				hit = level.clip(new ClipContext(eye, targetCenter,
+						ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+			} catch (Throwable t) {
+				SearchMod.LOGGER.debug("AutoMiner raycast failed", t);
+				hit = null;
+			}
+			if (hit == null || hit.getType() == HitResult.Type.MISS
+					|| hit.getBlockPos().equals(target)) {
+				pendingBfsWalkDir = null;
+				return target;
+			}
+			BlockPos obstacle = hit.getBlockPos();
+			BlockState obState = level.getBlockState(obstacle);
+			if (canMine(obState, level, obstacle)) {
+				pendingBfsWalkDir = null;
+				return obstacle;
+			}
+			// Obstacle is unbreakable (bedrock / barrier) — fall through to BFS so
+			// the bot can try to walk around it instead.
+		}
+
+		// (2) Target out of reach (or blocked by an unbreakable obstacle within reach):
+		// look for a walkable air route. If one exists, walk it.
 		//
 		// BFS is the single most expensive thing in the autominer (up to 256 nodes ×
 		// 3 getBlockState calls per node). Cache by (playerBlockPos, target): while
@@ -635,32 +662,6 @@ public final class AutoMiner {
 			}
 		}
 		pendingBfsWalkDir = null;
-
-		// (2) and (3) — no air path; target in reach: check if there's a clear line
-		// of sight to it.
-		if (distSq <= reach * reach) {
-			BlockHitResult hit;
-			try {
-				hit = level.clip(new ClipContext(eye, targetCenter,
-						ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
-			} catch (Throwable t) {
-				// Unlikely but defensive — fall through to tunnel logic on raycast failure.
-				SearchMod.LOGGER.debug("AutoMiner raycast failed", t);
-				hit = null;
-			}
-			if (hit == null || hit.getType() == HitResult.Type.MISS
-					|| hit.getBlockPos().equals(target)) {
-				return target;
-			}
-			// Raycast hit a different block — that's our obstacle.
-			BlockPos obstacle = hit.getBlockPos();
-			BlockState obState = level.getBlockState(obstacle);
-			if (canMine(obState, level, obstacle)) {
-				return obstacle;
-			}
-			// Unbreakable (bedrock etc.) — fall through to tunnel-step logic which will
-			// usually find a different breakable obstacle adjacent to the player.
-		}
 
 		// Tunnel-step direction toward target.
 		Direction cardinal = bestForwardDir(level, player, target, cfg);
@@ -941,13 +942,21 @@ public final class AutoMiner {
 			boolean clearHead = isPassable(level.getBlockState(fwdHead), level, fwdHead);
 			double dot = d.getStepX() * dxT + d.getStepZ() * dzT;
 			double score = dot;
-			if (clearFeet && clearHead) score += 100.0; // huge bonus for not breaking
+			// Air bonus only when this direction actually makes progress toward the
+			// target. Previously the +100 was unconditional, so when the bot was
+			// sitting in a 1- or 2-wide tunnel perpendicular to the target it would
+			// happily walk back and forth along the tunnel (both open ends were
+			// "open + dot≈0 = 100") instead of committing to mining the side wall
+			// toward the ore. Requiring dot > 0 means the wall toward the target
+			// (small positive score) beats walking sideways (zero score, no bonus).
+			if (clearFeet && clearHead && dot > 0) score += 100.0;
 			// Stickiness: small bonus for the direction we picked last tick. This
 			// only matters when scores are otherwise within ~5 units of each other —
 			// not enough to override a real "this side is open / target is over
 			// there" signal, but enough to stop direction flapping at intersections
-			// where two cardinals look equally good.
-			if (d == lastWalkDir) score += 5.0;
+			// where two cardinals look equally good. Only sticky on directions with
+			// positive dot so we don't get pinned overshooting past the target.
+			if (d == lastWalkDir && dot > 0) score += 5.0;
 			// Hazard demotion. A direction that walks straight into lava / off a
 			// big drop is much worse than even "have to break a wall here" — we
 			// want the bot to prefer punching through a side wall over committing
