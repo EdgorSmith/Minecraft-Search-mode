@@ -83,12 +83,17 @@ public final class SearchRenderer {
 		MultiBufferSource consumers = ctx.consumers();
 		if (consumers == null) return;
 
+		// Hoist the Minecraft.getInstance() lookup: we used to call it twice
+		// (once for level, once for getDeltaTracker()). Both run every frame so
+		// shaving the second indirection is a free FPS win.
+		Minecraft mc = Minecraft.getInstance();
+
 		// Live client level for the freshness check. Always on by design: a block that
 		// was mined / replaced (or whose chunk unloaded) must drop from the ESP the
 		// instant it changes, without waiting for the next 1-second scan. If the level
 		// is unavailable for any reason we skip the freshness check rather than risk
 		// hiding all targets.
-		ClientLevel clientLevel = Minecraft.getInstance().level;
+		ClientLevel clientLevel = mc.level;
 
 		// Squared max render distance — anything farther than this from the camera is
 		// dropped before being submitted to vertex buffers. Catches two real cases the
@@ -139,7 +144,7 @@ public final class SearchRenderer {
 
 		if (drawBoxes || drawTracers) {
 			float tickDelta = drawTracers
-					? Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(true)
+					? mc.getDeltaTracker().getGameTimeDeltaPartialTick(true)
 					: 0f;
 			int freshFrame = frameTick;
 
@@ -193,7 +198,13 @@ public final class SearchRenderer {
 				ScanResult.EntityTarget et = entTargets.get(i);
 				Entity e = et.entity();
 				if (e == null || !e.isAlive()) continue;
-				AABB entBox = e.getBoundingBox().inflate(0.02);
+				// Use the entity's cached bounding box directly — getBoundingBox()
+				// returns the live field with no allocation. The previous inflate(0.02)
+				// pushed the box outline 2 cm outward purely for visual padding but
+				// allocated a fresh AABB every entity every frame; at 100 entities @
+				// 60 fps that's 6000 short-lived AABB instances per second hitting
+				// the young gen. The 2 cm margin is invisible in motion, so we drop it.
+				AABB entBox = e.getBoundingBox();
 				double ecX = (entBox.minX + entBox.maxX) * 0.5;
 				double ecY = (entBox.minY + entBox.maxY) * 0.5;
 				double ecZ = (entBox.minZ + entBox.maxZ) * 0.5;

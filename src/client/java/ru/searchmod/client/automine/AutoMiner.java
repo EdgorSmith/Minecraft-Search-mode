@@ -144,6 +144,18 @@ public final class AutoMiner {
 	private static final int LAVA_CACHE_TTL_TICKS = 40;
 	/** TTL (ticks) for the BFS reachability cache while the player stays in the same block. */
 	private static final int BFS_CACHE_TTL_TICKS = 5;
+	/** Squared eye-to-target distance below which the bot just swings instead of trying
+	 *  to walk one block closer first. ~2 blocks: at this range the bot is visually
+	 *  next to the ore, taking another step looks twitchy. */
+	private static final double CLOSE_MINE_DISTSQ = 4.0;
+	/** Termination "reach" for the close-approach BFS: only walk paths that get the
+	 *  player within this many blocks of the target. Lower than {@code autoMineReach}
+	 *  so we actually approach, not just confirm we're already within swinging range. */
+	private static final float CLOSE_BFS_REACH = 2.0f;
+	/** Node budget for the close-approach BFS. Tight on purpose — if no path that
+	 *  short exists, drop through to direct mining rather than walking a long detour
+	 *  through the cave just to "approach" cosmetically. */
+	private static final int CLOSE_APPROACH_BUDGET = 16;
 	/** Run {@link #expireBlacklist()} only every Nth tick — the map is tiny and stale entries are harmless. */
 	private static final int BLACKLIST_SWEEP_PERIOD_TICKS = 20;
 	/** Re-verify {@link #isStillSelected} on the active target every Nth tick — block IDs don't change fast. */
@@ -572,13 +584,17 @@ public final class AutoMiner {
 	/**
 	 * Decide which block the player should be breaking this tick. Logic in priority order:
 	 * <ol>
+	 *   <li>If the target is within reach but not yet adjacent (distSq &gt; {@code
+	 *       CLOSE_MINE_DISTSQ}), try a small-budget BFS to find a walk step that gets
+	 *       us closer. User-visible: the bot visually approaches the ore before
+	 *       swinging instead of lobbing strikes from 5 blocks away. Budget is tight so
+	 *       we don't take a long cave detour just to look like we approached — if no
+	 *       short approach exists, we drop straight through to direct mining.</li>
 	 *   <li>If the ore target is in reach, raycast from the eye toward it: if the cast
 	 *       reaches the target with nothing in the way, mine the target; if it hits a
-	 *       (breakable) block first, mine that obstacle. Runs BEFORE BFS so that a
-	 *       1-2 block wall between the bot and a close ore is always punched through
-	 *       directly instead of taking a long air detour through the cave. User-visible
-	 *       fix: stops the "ходит влево-вправо на двух блоках" oscillation where BFS
-	 *       found a long air path round-trip and the first-step flipped each block.</li>
+	 *       (breakable) block first, mine that obstacle. A thin wall between the bot
+	 *       and a close ore is punched through directly here instead of taking a long
+	 *       air detour through the cave.</li>
 	 *   <li>If the target is out of reach, BFS for a walkable air route; if one exists,
 	 *       walk it instead of breaking blocks.</li>
 	 *   <li>Stair UP if the target is at least 2 blocks above us: mine the forward
@@ -597,11 +613,30 @@ public final class AutoMiner {
 		double distSq = eye.distanceToSqr(targetCenter);
 		double reach = cfg.autoMineReach;
 
+		// (0) Close-approach: if the ore is in reach but the bot is still > ~2 blocks
+		// from it, try a tight-budget BFS that terminates only at nodes very close
+		// to the target. If we find one, walk that direction. Tight budget (16) and
+		// tight terminator (CLOSE_BFS_REACH) keep this from re-triggering the long
+		// cave-detour oscillation that an unbounded BFS used to cause; we'd rather
+		// drop to direct mining than walk halfway around a cave just to "approach"
+		// for cosmetics. Skipped when target is already adjacent so the bot doesn't
+		// take a half-step before each swing.
+		if (distSq > CLOSE_MINE_DISTSQ && distSq <= reach * reach
+				&& cfg.autoMinePathSearchNodes > 0) {
+			Direction closerDir = bfsTowardTarget(level, player, target,
+					CLOSE_APPROACH_BUDGET, CLOSE_BFS_REACH);
+			if (closerDir != null) {
+				pendingBfsWalkDir = closerDir;
+				return null;
+			}
+		}
+
 		// (1) Within-reach direct mining: if the target is close enough to swing at
 		// and the LoS ray reaches it, mine it (or the breakable obstacle in the way).
-		// Runs BEFORE BFS so a thin wall between us and a close ore is always punched
-		// through directly instead of the bot walking a long air detour. When the
-		// obstacle is on the LoS ray its distance is <= distSq, so reach is sufficient.
+		// Runs BEFORE the full BFS so a thin wall between us and a close ore is
+		// always punched through directly instead of the bot walking a long air
+		// detour. When the obstacle is on the LoS ray its distance is <= distSq,
+		// so reach is sufficient.
 		if (distSq <= reach * reach) {
 			BlockHitResult hit;
 			try {
