@@ -1,6 +1,7 @@
 package ru.searchmod.client.gui;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -9,11 +10,14 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.block.Block;
+import ru.searchmod.SearchMod;
 import ru.searchmod.client.SearchModClient;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
@@ -69,27 +73,24 @@ public class SearchScreen extends Screen {
 	private static final int X_BTN = 0xFFAA3333;
 	private static final int X_BTN_HOVER = 0xFFCC4444;
 
-	/**
-	 * Color palette presented in SELECTED rows. Click the swatch on a row to cycle
-	 * through these — the chosen color is written to {@code blockColorOverrides} or
-	 * {@code entityColorOverrides} and used by both the renderer (tracers + chams)
-	 * and the GUI. The first slot (value {@code -1}) means "AUTO" — fall back to
-	 * the deterministic per-id color (current default).
-	 */
-	private static final int[] COLOR_PALETTE = new int[]{
-			-1, // AUTO (per-id hash)
-			0xFFFF4444, // red
-			0xFFFF8800, // orange
-			0xFFFFCC00, // yellow
-			0xFF44CC44, // green
-			0xFF00FFCC, // teal
-			0xFF00CCFF, // cyan
-			0xFF4477FF, // blue
-			0xFF8844FF, // violet
-			0xFFFF55FF, // magenta
-			0xFFFFFFFF, // white
-			0xFF888888  // gray
-	};
+	/* ===== color wheel picker =====
+	 * Clicking a swatch in the SELECTED tab opens a full HSV color-wheel picker
+	 * centered on the screen. Hue varies by angle (red at top, going clockwise
+	 * through orange / yellow / green / cyan / blue / magenta — matches the
+	 * reference palette image), saturation by radius (white at center, fully
+	 * saturated at the edge), value fixed at 100%. The wheel is rendered from a
+	 * single 128×128 RGBA texture generated lazily on first open, with pixels
+	 * outside the circle alpha=0 so the background of the picker stays
+	 * transparent (no square block behind the donut). */
+	/** Side length of the wheel texture in texels. */
+	private static final int WHEEL_TEX_SIZE = 128;
+	/** Radius of the wheel widget on screen, in GUI pixels. */
+	private static final int PICKER_RADIUS = 60;
+	/** Lazy-built HSV wheel texture. Built once and re-used for every open. */
+	private static DynamicTexture wheelTexture = null;
+	/** ResourceLocation under which {@link #wheelTexture} is registered with the
+	 *  texture manager. {@code null} until {@link #ensureWheelTexture()} runs. */
+	private static ResourceLocation wheelTextureLoc = null;
 
 	private enum Tab {
 		BLOCKS("BLOCKS"),
@@ -124,6 +125,19 @@ public class SearchScreen extends Screen {
 	 */
 	private int activeScrollbar = -1;
 	private int scrollbarDragYOffset = 0;
+
+	/* ===== picker state =====
+	 * When {@code pickerTargetId} is non-null the color wheel picker is open. All
+	 * input (clicks, drags, key presses) is routed through the picker first so it
+	 * acts as a modal overlay. {@code pickerOverrides} is the underlying override
+	 * map (either {@code cfg.blockColorOverrides} or {@code cfg.entityColorOverrides})
+	 * that we write back to when the user picks a color. */
+	private String pickerTargetId = null;
+	private Map<String, Integer> pickerOverrides = null;
+	private int pickerCx = 0;
+	private int pickerCy = 0;
+	/** True while the mouse is being dragged inside the wheel — pick continuously. */
+	private boolean pickerDragging = false;
 
 	private EditBox searchBox;
 	private LimitSlider limitSlider;
@@ -346,6 +360,10 @@ public class SearchScreen extends Screen {
 			case SELECTED -> renderSelected(g, mouseX, mouseY);
 			case BLOCKS, ENTITIES -> renderList(g, mouseX, mouseY);
 		}
+
+		// Color wheel picker is rendered last so it sits on top of everything
+		// else (and dims the rest of the screen while open).
+		renderPicker(g, mouseX, mouseY);
 	}
 
 	private void renderSettings(GuiGraphics g, int mx, int my) {
@@ -455,9 +473,10 @@ public class SearchScreen extends Screen {
 		}
 		g.disableScissor();
 
-		// Scrollbar — 5px wide, easier to click+drag than the previous 3px sliver.
+		// Scrollbar — 10px wide so clicks land reliably; click anywhere on the
+		// track jumps the thumb there and starts a drag.
 		if (maxScroll > 0) {
-			drawScrollbar(g, x1 - 5, y0, x1, y1, rowsVisible, total, listScroll, maxScroll, mx, my);
+			drawScrollbar(g, x1 - 10, y0, x1, y1, rowsVisible, total, listScroll, maxScroll, mx, my);
 		}
 
 		int sy = panelY + panelH() - 12;
@@ -563,7 +582,7 @@ public class SearchScreen extends Screen {
 		g.disableScissor();
 
 		if (maxScroll > 0) {
-			drawScrollbar(g, x1 - 5, listTop, x1, listBottom, rowsVisible, total, scroll, maxScroll, mx, my);
+			drawScrollbar(g, x1 - 10, listTop, x1, listBottom, rowsVisible, total, scroll, maxScroll, mx, my);
 		}
 
 		if (total == 0) {
@@ -613,10 +632,205 @@ public class SearchScreen extends Screen {
 		return 0xFF000000 | (r << 16) | (gg << 8) | b;
 	}
 
+	/* ===== color wheel picker helpers ===== */
+
+	/** Lazy-build the HSV wheel texture and register it with the texture manager.
+	 *  Idempotent — subsequent calls are a no-op once {@link #wheelTexture} has
+	 *  been initialized. Pixels outside the circle are alpha=0 so the picker has
+	 *  no visible square background (just the donut), exactly like the reference
+	 *  palette image. Edge pixels are anti-aliased by linearly fading alpha within
+	 *  one texel of the boundary so the wheel reads as a smooth circle even at
+	 *  the relatively low texture resolution. */
+	private static void ensureWheelTexture() {
+		if (wheelTexture != null) return;
+		NativeImage img = new NativeImage(NativeImage.Format.RGBA, WHEEL_TEX_SIZE, WHEEL_TEX_SIZE, false);
+		double cx = (WHEEL_TEX_SIZE - 1) / 2.0;
+		double cy = (WHEEL_TEX_SIZE - 1) / 2.0;
+		double rMax = WHEEL_TEX_SIZE / 2.0 - 0.5;
+		for (int y = 0; y < WHEEL_TEX_SIZE; y++) {
+			for (int x = 0; x < WHEEL_TEX_SIZE; x++) {
+				double dx = x - cx;
+				double dy = y - cy;
+				double dist = Math.sqrt(dx * dx + dy * dy);
+				if (dist > rMax + 0.5) {
+					img.setPixelABGR(x, y, 0);
+					continue;
+				}
+				double angle = Math.atan2(dy, dx);
+				double hue = (angle + Math.PI / 2.0) / (Math.PI * 2.0);
+				if (hue < 0) hue += 1.0;
+				if (hue >= 1.0) hue -= 1.0;
+				double sat = Math.min(1.0, dist / rMax);
+				int rgb = java.awt.Color.HSBtoRGB((float) hue, (float) sat, 1.0f);
+				int r = (rgb >> 16) & 0xFF;
+				int g = (rgb >> 8) & 0xFF;
+				int b = rgb & 0xFF;
+				int alpha = 0xFF;
+				double edge = rMax - dist;
+				if (edge < 1.0) {
+					double a = (edge + 0.5);
+					if (a < 0) a = 0;
+					if (a > 1) a = 1;
+					alpha = (int) Math.round(255.0 * a);
+				}
+				// NativeImage RGBA format stores pixels in ABGR little-endian order.
+				int abgr = (alpha << 24) | (b << 16) | (g << 8) | r;
+				img.setPixelABGR(x, y, abgr);
+			}
+		}
+		DynamicTexture tex = new DynamicTexture(() -> "searchmod_color_wheel", img);
+		ResourceLocation loc = ResourceLocation.fromNamespaceAndPath(SearchMod.MOD_ID, "color_wheel");
+		Minecraft.getInstance().getTextureManager().register(loc, tex);
+		wheelTexture = tex;
+		wheelTextureLoc = loc;
+	}
+
+	/** Open the color wheel picker against the given id + override map. The picker
+	 *  is centered on the current screen so it works regardless of where the user
+	 *  has dragged the main panel. */
+	private void openPicker(String id, Map<String, Integer> overrides) {
+		pickerTargetId = id;
+		pickerOverrides = overrides;
+		pickerCx = this.width / 2;
+		pickerCy = this.height / 2;
+		pickerDragging = false;
+		ensureWheelTexture();
+	}
+
+	private void closePicker() {
+		pickerTargetId = null;
+		pickerOverrides = null;
+		pickerDragging = false;
+	}
+
+	/** Render the color wheel picker as a modal overlay. The whole screen is
+	 *  dimmed slightly so the picker reads as a foreground element while the
+	 *  panel underneath stays visible for context. The wheel itself is alpha-
+	 *  premultiplied so the area outside the donut shows the dimmed background
+	 *  (no square block behind the circle). */
+	private void renderPicker(GuiGraphics g, int mx, int my) {
+		if (pickerTargetId == null) return;
+		// Dim background.
+		g.fill(0, 0, this.width, this.height, 0xA0000000);
+
+		int x = pickerCx - PICKER_RADIUS;
+		int y = pickerCy - PICKER_RADIUS;
+		int size = PICKER_RADIUS * 2;
+		if (wheelTextureLoc != null) {
+			g.blit(RenderPipelines.GUI_TEXTURED, wheelTextureLoc,
+					x, y, 0f, 0f, size, size, size, size);
+		}
+
+		// Selected-color marker — only shown if an override is set. Position the
+		// marker at (hue, sat) inside the wheel. Without an override we leave the
+		// wheel unannotated; that visually communicates "AUTO / no override".
+		if (pickerOverrides != null) {
+			Integer ovr = pickerOverrides.get(pickerTargetId);
+			if (ovr != null) {
+				int rgb = ovr & 0xFFFFFF;
+				float[] hsb = java.awt.Color.RGBtoHSB(
+						(rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, null);
+				double angle = hsb[0] * Math.PI * 2.0 - Math.PI / 2.0;
+				double r = hsb[1] * PICKER_RADIUS;
+				int mxPos = (int) Math.round(pickerCx + r * Math.cos(angle));
+				int myPos = (int) Math.round(pickerCy + r * Math.sin(angle));
+				drawMarker(g, mxPos, myPos);
+			}
+		}
+
+		// Title text above the wheel.
+		String title = "Color: " + pickerTargetId;
+		int tw = this.font.width(title);
+		int titleY = pickerCy - PICKER_RADIUS - 16;
+		g.fill(pickerCx - tw / 2 - 4, titleY - 2, pickerCx + tw / 2 + 4, titleY + 10, 0xCC000000);
+		g.drawString(this.font, title, pickerCx - tw / 2, titleY, TEXT_PRIMARY, false);
+
+		// AUTO button — clears the override and returns to the deterministic
+		// per-id color. Positioned below the wheel.
+		int btnW = 60, btnH = 16;
+		int btnX = pickerCx - btnW / 2;
+		int btnY = pickerCy + PICKER_RADIUS + 8;
+		boolean btnHover = inside(mx, my, btnX, btnY, btnW, btnH);
+		g.fill(btnX, btnY, btnX + btnW, btnY + btnH, btnHover ? 0xFF3060A0 : 0xFF202028);
+		g.fill(btnX, btnY, btnX + btnW, btnY + 1, 0xFF80A0E0);
+		g.fill(btnX, btnY + btnH - 1, btnX + btnW, btnY + btnH, 0xFF80A0E0);
+		g.fill(btnX, btnY, btnX + 1, btnY + btnH, 0xFF80A0E0);
+		g.fill(btnX + btnW - 1, btnY, btnX + btnW, btnY + btnH, 0xFF80A0E0);
+		int aw = this.font.width("AUTO");
+		g.drawString(this.font, "AUTO", btnX + (btnW - aw) / 2, btnY + 4, TEXT_PRIMARY, false);
+
+		// Hint text below the AUTO button.
+		String hint = "Click outside or press ESC to close";
+		int hw = this.font.width(hint);
+		int hy = btnY + btnH + 6;
+		g.drawString(this.font, hint, pickerCx - hw / 2, hy, TEXT_SECONDARY, false);
+	}
+
+	/** Draw a small white-on-black ring at (cx, cy) for the picker's selected-
+	 *  color marker. Six pixels across, with a 1px black border so it stays
+	 *  legible on both the bright outer edge and the white center of the wheel. */
+	private static void drawMarker(GuiGraphics g, int cx, int cy) {
+		int x0 = cx - 3, y0 = cy - 3;
+		int x1 = cx + 3, y1 = cy + 3;
+		// Outer black ring.
+		g.fill(x0 - 1, y0 - 1, x1 + 1, y0, 0xFF000000);
+		g.fill(x0 - 1, y1, x1 + 1, y1 + 1, 0xFF000000);
+		g.fill(x0 - 1, y0, x0, y1, 0xFF000000);
+		g.fill(x1, y0, x1 + 1, y1, 0xFF000000);
+		// Inner white ring.
+		g.fill(x0, y0, x1, y0 + 1, 0xFFFFFFFF);
+		g.fill(x0, y1 - 1, x1, y1, 0xFFFFFFFF);
+		g.fill(x0, y0, x0 + 1, y1, 0xFFFFFFFF);
+		g.fill(x1 - 1, y0, x1, y1, 0xFFFFFFFF);
+	}
+
+	/** Translate a screen click inside the wheel into an HSV color, write it
+	 *  back to the override map, and ConfigManager.save. Returns {@code true} if
+	 *  the click was inside the wheel (in which case the caller should consume
+	 *  the click), {@code false} otherwise. */
+	private boolean applyPickerSample(double mx, double my) {
+		if (pickerTargetId == null || pickerOverrides == null) return false;
+		double dx = mx - pickerCx;
+		double dy = my - pickerCy;
+		double dist = Math.sqrt(dx * dx + dy * dy);
+		if (dist > PICKER_RADIUS) return false;
+		double angle = Math.atan2(dy, dx);
+		double hue = (angle + Math.PI / 2.0) / (Math.PI * 2.0);
+		if (hue < 0) hue += 1.0;
+		if (hue >= 1.0) hue -= 1.0;
+		double sat = Math.min(1.0, dist / PICKER_RADIUS);
+		int rgb = java.awt.Color.HSBtoRGB((float) hue, (float) sat, 1.0f) & 0xFFFFFF;
+		pickerOverrides.put(pickerTargetId, rgb);
+		ConfigManager.save();
+		return true;
+	}
+
 	@Override
 	public boolean mouseClicked(MouseButtonEvent ev, boolean dblClick) {
 		double mx = ev.x();
 		double my = ev.y();
+
+		// Picker is modal: while open it consumes ALL clicks. AUTO clears the
+		// override; clicking the wheel picks a color and starts a drag-pick;
+		// anything else (background, outside both wheel and AUTO) closes the
+		// picker so the user can dismiss it without ESC.
+		if (pickerTargetId != null) {
+			int btnW = 60, btnH = 16;
+			int btnX = pickerCx - btnW / 2;
+			int btnY = pickerCy + PICKER_RADIUS + 8;
+			if (inside((int) mx, (int) my, btnX, btnY, btnW, btnH)) {
+				if (pickerOverrides != null) pickerOverrides.remove(pickerTargetId);
+				ConfigManager.save();
+				closePicker();
+				return true;
+			}
+			if (applyPickerSample(mx, my)) {
+				pickerDragging = true;
+				return true;
+			}
+			closePicker();
+			return true;
+		}
 
 		// Close X
 		if (inside((int) mx, (int) my, panelX + W - 14, panelY + 2, 12, 12)) {
@@ -657,11 +871,17 @@ public class SearchScreen extends Screen {
 		}
 
 		if (tab == Tab.SETTINGS) {
-			// Try our custom click handling first (toggles, REMOVE LIMIT button,
-			// automine sub-menu). If nothing matches, fall through to super so the
-			// slider widgets (Limit, Scan radius, Speed) get the click — otherwise
-			// the sliders look broken because we eat the event.
+			// Sliders first as an explicit safety net: route the click straight
+			// into the slider widget AND mark it as the focused element so the
+			// follow-up mouseDragged ticks reach it. Without this the limit /
+			// scan-radius / speed sliders were occasionally "swallowed" by some
+			// upstream handler and never registered the click.
+			if (dispatchSliderClick(ev, mx, my)) return true;
+			// Then our custom click handling (toggles, REMOVE LIMIT button,
+			// automine sub-menu).
 			if (handleSettingsClick((int) mx, (int) my)) return true;
+			// Finally, regular Screen dispatch as a last resort (the standard
+			// path that handles other built-in widgets).
 			return super.mouseClicked(ev, dblClick);
 		}
 		if (tab == Tab.SELECTED) {
@@ -693,6 +913,24 @@ public class SearchScreen extends Screen {
 		return super.mouseClicked(ev, dblClick);
 	}
 
+	/** Hand the click straight to whichever slider widget it lands on, so the
+	 *  three sliders (Limit, Scan radius, Speed) never get swallowed by anything
+	 *  else in this screen's event chain. Also flags the slider as focused so the
+	 *  subsequent {@code mouseDragged} ticks reach it. */
+	private boolean dispatchSliderClick(MouseButtonEvent ev, double mx, double my) {
+		AbstractSliderButton[] sliders = { limitSlider, scanRadiusSlider, speedSlider };
+		for (AbstractSliderButton s : sliders) {
+			if (s == null || !s.active || !s.visible) continue;
+			if (!s.isMouseOver(mx, my)) continue;
+			boolean handled = s.mouseClicked(ev, false);
+			if (handled) {
+				this.setFocused(s);
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Probe the given scrollbar (kind = 0/1/2) for a thumb-hit and, if hit, capture
 	 *  drag-offset and start tracking. Returns true if a drag was started or the
 	 *  track was clicked for page-scroll. */
@@ -719,12 +957,20 @@ public class SearchScreen extends Screen {
 			scrollbarDragYOffset = my - thumbY;
 			return true;
 		}
-		int pageRows = Math.max(1, rowsVisible - 1);
-		if (my < thumbY) {
-			setScroll(kind, scroll - pageRows);
-		} else {
-			setScroll(kind, scroll + pageRows);
-		}
+		// Click anywhere else on the track → snap the thumb so its centre is on
+		// the cursor and immediately start a drag from there. That's how scrollbars
+		// in browsers / OS chrome behave, and it makes the 10px-wide track usable
+		// without having to chase a tiny moving thumb.
+		int sbH = y1 - y0;
+		int trackH = sbH - thumbH;
+		if (trackH <= 0) return false;
+		int newThumbRel = my - y0 - thumbH / 2;
+		if (newThumbRel < 0) newThumbRel = 0;
+		if (newThumbRel > trackH) newThumbRel = trackH;
+		int newScroll = (int) Math.round((newThumbRel / (double) trackH) * maxScroll);
+		setScroll(kind, newScroll);
+		activeScrollbar = kind;
+		scrollbarDragYOffset = thumbH / 2;
 		return true;
 	}
 
@@ -736,7 +982,7 @@ public class SearchScreen extends Screen {
 			int x1 = panelX + W - 4;
 			int y0 = panelY + TITLE_H + TAB_H + 22;
 			int y1 = panelY + panelH() - 14;
-			int sbX = x1 - 5;
+			int sbX = x1 - 10;
 			int rowsVisible = (y1 - y0) / ROW_H;
 			int total = filtered.size();
 			return new int[]{sbX, y0, x1, y1, total, rowsVisible, listScroll};
@@ -753,7 +999,7 @@ public class SearchScreen extends Screen {
 		int eBottom = contentBottom;
 		int x0 = panelX + 4;
 		int x1 = panelX + W - 4;
-		int sbX = x1 - 5;
+		int sbX = x1 - 10;
 		if (kind == 1) {
 			int listTop = bTop + headerH + 1;
 			int listBottom = bBottom;
@@ -856,8 +1102,8 @@ public class SearchScreen extends Screen {
 	}
 
 	/** Click handling for SELECTED tab. The X button (left) removes the row, the
-	 *  color swatch cycles through {@link #COLOR_PALETTE}; clicking anywhere else
-	 *  on the row also removes it. */
+	 *  color swatch opens the HSV color wheel picker; clicking anywhere else on
+	 *  the row also removes it. */
 	private boolean handleSelectedClick(int mx, int my) {
 		SearchConfig cfg = ConfigManager.get();
 		int contentTop = panelY + TITLE_H + TAB_H + 4;
@@ -910,11 +1156,13 @@ public class SearchScreen extends Screen {
 			overrides.remove(item.id());
 			return true;
 		}
-		// Color swatch click → cycle palette.
+		// Color swatch click → open the HSV color wheel picker over the screen.
+		// Picker writes back to {@code overrides} for this id, so the swatch is
+		// effectively a "colour for this block / entity" affordance.
 		int swatchX = x0 + 16;
 		int swatchY = ry + 2;
 		if (inside(mx, my, swatchX, swatchY, 10, 10)) {
-			cyclePaletteColor(item.id(), overrides);
+			openPicker(item.id(), overrides);
 			return true;
 		}
 		// Anywhere else on the row → remove.
@@ -923,30 +1171,12 @@ public class SearchScreen extends Screen {
 		return true;
 	}
 
-	/** Cycle through {@link #COLOR_PALETTE}. Slot 0 (value -1) means "AUTO" — clear
-	 *  the override. Cycle order is fixed so the user gets a predictable progression. */
-	private void cyclePaletteColor(String id, Map<String, Integer> overrides) {
-		Integer current = overrides.get(id);
-		int currentIdx = 0;
-		if (current != null) {
-			int currentRgb = current & 0xFFFFFF;
-			for (int i = 1; i < COLOR_PALETTE.length; i++) {
-				if ((COLOR_PALETTE[i] & 0xFFFFFF) == currentRgb) {
-					currentIdx = i;
-					break;
-				}
-			}
-		}
-		int nextIdx = (currentIdx + 1) % COLOR_PALETTE.length;
-		if (COLOR_PALETTE[nextIdx] == -1) {
-			overrides.remove(id);
-		} else {
-			overrides.put(id, COLOR_PALETTE[nextIdx] & 0xFFFFFF);
-		}
-	}
-
 	@Override
 	public boolean mouseReleased(MouseButtonEvent ev) {
+		if (pickerDragging) {
+			pickerDragging = false;
+			return true;
+		}
 		if (dragging) {
 			dragging = false;
 			ConfigManager.get().guiX = panelX;
@@ -963,6 +1193,24 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public boolean mouseDragged(MouseButtonEvent ev, double dx, double dy) {
+		// While dragging inside the picker — continuously sample new colors.
+		if (pickerDragging && pickerTargetId != null) {
+			double pdx = ev.x() - pickerCx;
+			double pdy = ev.y() - pickerCy;
+			double pdist = Math.sqrt(pdx * pdx + pdy * pdy);
+			if (pdist <= PICKER_RADIUS) {
+				applyPickerSample(ev.x(), ev.y());
+			} else {
+				// Clamp to wheel edge so dragging beyond the circle still picks the
+				// most-saturated colour along the cursor's direction — feels less
+				// twitchy than freezing the color when the cursor leaves the wheel.
+				double ang = Math.atan2(pdy, pdx);
+				double ex = pickerCx + Math.cos(ang) * (PICKER_RADIUS - 0.5);
+				double ey = pickerCy + Math.sin(ang) * (PICKER_RADIUS - 0.5);
+				applyPickerSample(ex, ey);
+			}
+			return true;
+		}
 		if (dragging) {
 			int newX = clampX((int) ev.x() - dragOffX);
 			int newY = clampY((int) ev.y() - dragOffY);
@@ -1046,6 +1294,13 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent ev) {
+		// While the color picker is open, ESC closes the picker (not the whole
+		// screen) so the user can dismiss the picker without losing their
+		// position in the SELECTED list.
+		if (pickerTargetId != null && ev.key() == InputConstants.KEY_ESCAPE) {
+			closePicker();
+			return true;
+		}
 		// Re-press the "open menu" key (default R) while the screen is open ⇒ close it.
 		// Lets the user toggle the GUI with a single key without reaching for ESC.
 		if (isOpenMenuKey(ev)) {
@@ -1072,6 +1327,7 @@ public class SearchScreen extends Screen {
 
 	@Override
 	public void onClose() {
+		closePicker();
 		ConfigManager.get().guiX = panelX;
 		ConfigManager.get().guiY = panelY;
 		ConfigManager.save();

@@ -217,6 +217,19 @@ public final class AutoMiner {
 	 *  "toward target as the crow flies" and would walk straight into a wall when
 	 *  the path bends around). */
 	private static Direction pendingBfsWalkDir = null;
+	/** Per-step direction commit. Once the walker picks a cardinal it holds onto
+	 *  that cardinal until {@code player.blockPosition()} changes — i.e. until we
+	 *  finish walking the current block. Without this the BFS first-step
+	 *  recomputes every tick and on diagonal targets it legitimately alternates
+	 *  between two equally-short paths each tick → the bot visibly "ходит влево
+	 *  вправо" for a second or two before settling. Committing per-block lets the
+	 *  bot finish one move before reconsidering. Reset on target change, screen
+	 *  open, hazard pause, and any other state transition that should
+	 *  re-plan. */
+	private static Direction stepCommitDir = null;
+	/** Player block-pos when {@link #stepCommitDir} was set; commit is valid only
+	 *  while {@code player.blockPosition()} still equals this. */
+	private static BlockPos stepCommitStartBlock = null;
 	/** Cooldown map: target pos → tick at which the cooldown expires. */
 	private static final Map<BlockPos, Integer> blacklist = new HashMap<>();
 	/** Monotonic tick counter — used for the cooldown map. */
@@ -248,7 +261,10 @@ public final class AutoMiner {
 		MultiPlayerGameMode gm = mc.gameMode;
 
 		// Toggling off / unavailable conditions -> stop, restore neutral input.
-		if (!cfg.autoMine || player == null || level == null || gm == null
+		// player.isAlive() check: when the death screen is up we don't want to keep
+		// firing inputs; even if mc.screen catches the death overlay, networking can
+		// briefly resolve to a dead-player-yet-no-screen state.
+		if (!cfg.autoMine || player == null || !player.isAlive() || level == null || gm == null
 				|| mc.screen != null /* GUI open -> don't drive */) {
 			releaseControl(player, gm);
 			state = State.IDLE;
@@ -283,9 +299,17 @@ public final class AutoMiner {
 		if (cfg.autoMinePickupItems && tickCounter < pickupUntilTick) {
 			ItemEntity drop = findNearestDrop(level, player, cfg.autoMinePickupRadius);
 			if (drop != null) {
-				walkTowardEntity(player, level, drop, cfg);
-				state = State.PICKUP;
-				return;
+				// walkTowardEntity returns true while we're actively detouring; if it
+				// returns false the drop is unreachable (hazard / fall blocks our
+				// step) — abort the pickup window so we don't loop forever sneaking
+				// at the edge of a lava lake while a drop lingers in the lake.
+				boolean ok = walkTowardEntity(player, level, drop, cfg);
+				if (!ok) {
+					pickupUntilTick = 0;
+				} else {
+					state = State.PICKUP;
+					return;
+				}
 			}
 		}
 
@@ -515,6 +539,18 @@ public final class AutoMiner {
 		activeOreTarget = null;
 		activeOreTargetTicks = 0;
 		lastWalkDir = null;
+		// Wipe transient navigation state too. Carrying these across targets used
+		// to occasionally pin the walker to a stale direction or gap-jump lock
+		// even though the target had changed — manifested as "keeps walking the
+		// wrong way for a moment after acquiring a new ore".
+		pendingBfsWalkDir = null;
+		gapJumpLockedDir = null;
+		gapJumpLockedUntilTick = 0;
+		bfsCacheDir = null;
+		bfsCachePlayerPos = null;
+		bfsCacheTarget = null;
+		stepCommitDir = null;
+		stepCommitStartBlock = null;
 	}
 
 	private static boolean isBlacklisted(BlockPos pos) {
@@ -627,7 +663,7 @@ public final class AutoMiner {
 		}
 
 		// Tunnel-step direction toward target.
-		Direction cardinal = bestForwardDir(level, player, target);
+		Direction cardinal = bestForwardDir(level, player, target, cfg);
 		BlockPos feet = player.blockPosition();
 		BlockPos forwardFeet = feet.relative(cardinal);
 		BlockPos forwardHead = forwardFeet.above();
@@ -859,10 +895,16 @@ public final class AutoMiner {
 	 * Cheap LoS check: raycast from {@code from} center to {@code to} center; true
 	 * if nothing blocks except {@code to} itself. Used to confirm the BFS node we
 	 * picked can actually see the target block.
+	 *
+	 * <p>Raycast origin is at eye height (+1.62 above feet) — not feet-center.
+	 * The previous version used +0.5 which is mid-body; a slab one block ahead at
+	 * eye level would falsely block the cast even though a real player could mine
+	 * the target by leaning over. Eye height gives the same answer the in-game
+	 * crosshair raycast uses.
 	 */
 	private static boolean hasLineOfSight(ClientLevel level, BlockPos from, BlockPos to) {
 		try {
-			Vec3 fromV = Vec3.atCenterOf(from).add(0, 0.5, 0); // eye-ish height
+			Vec3 fromV = Vec3.atCenterOf(from).add(0, 1.12, 0); // ≈ eye height (-0.5 base + 1.62 eye)
 			Vec3 toV = Vec3.atCenterOf(to);
 			BlockHitResult hit = level.clip(new ClipContext(fromV, toV,
 					ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, (Entity) null));
@@ -879,15 +921,19 @@ public final class AutoMiner {
 	 * (no new break needed) over directions that require breaking a wall. Among
 	 * equally-feasible options, picks the one closest to "toward target", with
 	 * a small stickiness bonus for {@link #lastWalkDir} so micro-changes in
-	 * player position can't flip the chosen direction every tick.
+	 * player position can't flip the chosen direction every tick. Directions
+	 * that lead directly into lava / a long fall are demoted so the bot picks
+	 * a safe sidestep when one exists ("обходной путь").
 	 */
-	private static Direction bestForwardDir(ClientLevel level, LocalPlayer player, BlockPos target) {
+	private static Direction bestForwardDir(ClientLevel level, LocalPlayer player, BlockPos target, SearchConfig cfg) {
 		BlockPos feet = player.blockPosition();
 		double dxT = target.getX() + 0.5 - player.getX();
 		double dzT = target.getZ() + 0.5 - player.getZ();
 
 		Direction best = cardinalToward(player, target);
 		double bestScore = -Double.MAX_VALUE;
+		boolean avoidHazards = cfg != null && cfg.autoMineAvoidHazards;
+		int safeFall = cfg != null ? cfg.autoMineSafeFallBlocks : 3;
 		for (Direction d : HORIZONTAL) {
 			BlockPos fwdFeet = feet.relative(d);
 			BlockPos fwdHead = fwdFeet.above();
@@ -902,6 +948,14 @@ public final class AutoMiner {
 			// there" signal, but enough to stop direction flapping at intersections
 			// where two cardinals look equally good.
 			if (d == lastWalkDir) score += 5.0;
+			// Hazard demotion. A direction that walks straight into lava / off a
+			// big drop is much worse than even "have to break a wall here" — we
+			// want the bot to prefer punching through a side wall over committing
+			// suicide. The penalty is larger than the air-bonus so a clear-air
+			// hazardous direction still loses to a wall-blocked safe direction.
+			if (avoidHazards && isCardinalDangerous(level, player, d, safeFall)) {
+				score -= 300.0;
+			}
 			if (score > bestScore) {
 				bestScore = score;
 				best = d;
@@ -909,6 +963,49 @@ public final class AutoMiner {
 		}
 		lastWalkDir = best;
 		return best;
+	}
+
+	/**
+	 * Direction-flavoured hazard probe: tests whether stepping one block in
+	 * direction {@code d} from the player's current block would land in lava
+	 * or off a fall bigger than {@code safeFall}.
+	 *
+	 * <p>Uses {@code player.blockPosition().relative(d)} (block-aligned) rather
+	 * than a float lookahead from {@code player.getX/Z()}. The float version
+	 * was inconsistent: depending on the player's sub-block offset along the
+	 * step axis, a 0.9-block lookahead could sample either the CURRENT block
+	 * (safe — we're standing on it) or the block AHEAD (potentially dangerous).
+	 * That bounced the probe's answer as the player walked along the axis,
+	 * which interacted badly with the blacklist logic and made the autominer
+	 * flip between targets. Block-aligned matches what BFS uses
+	 * ({@link #canStandAt} / {@link #canStandAtPermissive}) so the two stay in
+	 * agreement, eliminating the "BFS says safe / probe says danger" loop.
+	 */
+	private static boolean isCardinalDangerous(ClientLevel level, LocalPlayer player,
+											   Direction d, int safeFall) {
+		try {
+			BlockPos feetAhead = player.blockPosition().relative(d);
+			BlockPos headAhead = feetAhead.above();
+			if (isLava(level.getBlockState(feetAhead))) return true;
+			if (isLava(level.getBlockState(headAhead))) return true;
+			BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos(
+					feetAhead.getX(), feetAhead.getY() - 1, feetAhead.getZ());
+			int floorYAhead = Integer.MIN_VALUE;
+			for (int n = 0; n <= safeFall + 1; n++) {
+				BlockState s = level.getBlockState(cursor);
+				if (isLava(s)) return true;
+				if (!s.isAir() && !s.getCollisionShape(level, cursor).isEmpty()) {
+					floorYAhead = cursor.getY();
+					break;
+				}
+				cursor.move(0, -1, 0);
+			}
+			if (floorYAhead == Integer.MIN_VALUE) return true; // nothing solid within safeFall+1
+			int drop = feetAhead.getY() - floorYAhead - 1;
+			return drop > safeFall;
+		} catch (Throwable t) {
+			return true; // pessimistic when block lookup fails
+		}
 	}
 
 	/** True if a block state is something we'd want to break before stepping into it
@@ -971,23 +1068,69 @@ public final class AutoMiner {
 			gapJumpLockedDir = null;
 		}
 
-		// If BFS just found an air route to the target, follow ITS first step —
-		// not "toward target as the crow flies". Without this, a path that bends
-		// around a wall makes the walker walk straight into the wall and either
-		// stall there or start punching through it ("digging random unnecessary
-		// blocks at the corner").
-		Direction cardinal = gapLocked
-				? gapJumpLockedDir
-				: (pendingBfsWalkDir != null
-						? pendingBfsWalkDir
-						: bestForwardDir(level, player, target));
+		// Per-block direction commit. Once we picked a cardinal, hold onto it
+		// until the player crosses into the next block. Without this BFS
+		// recomputes every tick and on diagonal targets equally-short paths
+		// alternate first-step → the bot visibly wobbles for ~1 second before
+		// settling. Committing per-block lets the bot complete one cardinal
+		// step before reconsidering. The gap-jump lock takes precedence (it
+		// covers the in-air arc, not just one block) and bestForwardDir's
+		// hazard penalty still applies when we re-plan after a step.
+		BlockPos curBlock = player.blockPosition();
+		boolean stepCommitValid = stepCommitDir != null
+				&& stepCommitStartBlock != null
+				&& stepCommitStartBlock.equals(curBlock);
+
+		Direction cardinal;
+		if (gapLocked) {
+			cardinal = gapJumpLockedDir;
+		} else if (stepCommitValid) {
+			cardinal = stepCommitDir;
+		} else if (pendingBfsWalkDir != null) {
+			// If BFS just found an air route to the target, follow ITS first step —
+			// not "toward target as the crow flies". A path that bends around a
+			// wall makes the walker walk straight into the wall and either stall
+			// there or start punching through it ("digging random unnecessary
+			// blocks at the corner").
+			cardinal = pendingBfsWalkDir;
+		} else {
+			cardinal = bestForwardDir(level, player, target, cfg);
+		}
+
+		// Refresh the commit snapshot whenever we actually re-planned (commit was
+		// invalid this tick — either we just crossed a boundary, just started,
+		// or some other reset cleared the commit fields).
+		if (!stepCommitValid) {
+			stepCommitDir = cardinal;
+			stepCommitStartBlock = curBlock;
+		}
 		lastWalkDir = cardinal;
 		float wantYaw = cardinalYaw(cardinal);
 		applyHumanRotation(player, wantYaw, 0f, cfg);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
 		boolean canWalk = Math.abs(yawErr) <= WALK_AIM_DEG;
-		boolean blocked = canWalk && isBlockedAhead(level, player);
+		// Important: the "ahead" checks below sample blocks using the CHOSEN
+		// cardinal, not the player's current yaw. During the multi-tick yaw
+		// rotation toward `cardinal`, player.getYRot() lags behind, and using it
+		// to compute the look-ahead position resolves to a block diagonal from
+		// where we actually intend to step. That mismatch was the original source
+		// of the "glitches at a 1-block hole / false-positive hazard" complaints —
+		// even when bestForwardDir picked a safe cardinal, the yaw-based hazard
+		// probe still saw the OLD direction's hazard and blacklisted the target.
+		boolean blocked = canWalk && isBlockedAheadCardinal(level, player, cardinal);
+		// Head-level obstacle in front (1-block-hole-in-wall scenario): the feet
+		// space might be open, but a solid block at head level means walking
+		// forward just bonks the player into the wall and stalls forever. Treat
+		// it as "stop walking this tick" so the next tick's computeMiningStep
+		// observes the head obstacle and breaks it. Also invalidate the BFS
+		// cache so we don't get pinned to a stale "go forward" decision.
+		boolean headBlocked = canWalk && isHeadBlockedAheadCardinal(level, player, cardinal);
+		if (headBlocked) {
+			bfsCacheDir = null;
+			bfsCachePlayerPos = null;
+			bfsCacheTarget = null;
+		}
 		// 1-block gap detection: if there's a hole in the floor directly ahead but
 		// a landing spot one block further, jump over it. Bug-3 fix at the walker
 		// level — even when BFS isn't driving (no path computed yet), the manual
@@ -1001,30 +1144,35 @@ public final class AutoMiner {
 			gapJumpLockedUntilTick = tickCounter + GAP_JUMP_LOCK_TICKS;
 		}
 
-		boolean dangerous = cfg.autoMineAvoidHazards && canWalk
-				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		// Hazard probe is against the CHOSEN cardinal, not the player's current
+		// yaw — same reason as the blocked/headBlocked checks above. Crucially:
+		//   1) When BFS approved the path, SKIP the hazard probe. BFS already
+		//      vetted reachable nodes via canStandAt() which rejects spots with
+		//      neighbour lava or deep drops. Running a second, looser, float-
+		//      lookahead probe was the source of "BFS says safe / probe says
+		//      danger" disagreement that blacklisted otherwise-fine ores.
+		//   2) When dangerous and BFS is NOT driving, we DON'T blacklist the
+		//      target — that caused target oscillation ("ходит туда сюда").
+		//      Instead we just sneak in place this tick. If we're truly stuck,
+		//      updateActiveTargetBookkeeping's stuck-budget will blacklist the
+		//      target after ~stuckBudget ticks of no progress and selectTarget
+		//      will pick something else then.
+		boolean bfsDriven = pendingBfsWalkDir != null;
+		boolean dangerous = !bfsDriven && cfg.autoMineAvoidHazards && canWalk
+				&& isCardinalDangerous(level, player, cardinal, cfg.autoMineSafeFallBlocks);
 		// If we have a gap to jump and the "danger" we detected is just that 1-block
 		// hole (landing is fine), don't bail out — let the jump fire. Without this
-		// override, isStepDangerous flagged the hole and we entered HAZARD state.
+		// override, isCardinalDangerous flagged the hole and we entered HAZARD state.
 		// Same logic if we're mid-gap-jump-lock: trust the prior gap-detection
-		// decision so a mid-air isStepDangerous reading doesn't yank us back.
+		// decision so a mid-air reading doesn't yank us back.
 		if (gapAhead || gapLocked) dangerous = false;
 		if (dangerous) {
 			if (hazardChatCooldown == 0) {
 				player.displayClientMessage(
-						Component.literal("[AutoMiner] Path blocked by lava / fall — trying another ore"),
+						Component.literal("[AutoMiner] Hazard ahead — pausing"),
 						true);
 				hazardChatCooldown = NO_PICK_CHAT_COOLDOWN_TICKS;
 			}
-			// "Продолжение копки через другой путь": blacklist this ore for the
-			// configured cooldown so selectTarget picks a different one on the
-			// next tick. Without this we'd keep banging into the same lava lake
-			// every tick forever — the user has to manually move the player to
-			// unstick the autominer. Picking a different ore is "find another
-			// route" by way of finding a different goal.
-			int cooldown = Math.max(40, cfg.autoMineTargetCooldownTicks);
-			blacklist.put(target, tickCounter + cooldown);
-			clearActiveTarget();
 			pendingInput = new Input(
 					false, false, false, false,
 					false,
@@ -1054,9 +1202,14 @@ public final class AutoMiner {
 		// waste the press (vanilla ignores jump while airborne) or, worse, queue
 		// it for the next ground tick and end up double-jumping right after
 		// landing, which looks like the bot is "hopping in place".
-		boolean wantJump = (blocked && grounded) || gapAhead;
+		// Jumping into a head-blocked square is hopeless: we'd just bonk our head
+		// repeatedly. So we suppress jump (and forward) when headBlocked and let
+		// the mining step on the next tick clear the obstacle.
+		boolean wantJump = ((blocked && !headBlocked) && grounded) || gapAhead;
+		boolean wantForward = canWalk && !headBlocked;
+		if (!wantForward) sprint = false;
 		pendingInput = new Input(
-				/* forward */ canWalk,
+				/* forward */ wantForward,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
@@ -1196,7 +1349,9 @@ public final class AutoMiner {
 			// Block we want to mine is past our reach — close distance while continuing
 			// to face it (no cardinal snap here, we're aiming directly at the block).
 			boolean canWalk = Math.abs(yawErr) <= WALK_AIM_DEG;
+			boolean grounded = isGrounded(player);
 			boolean blocked = canWalk && isBlockedAhead(level, player);
+			boolean headBlocked = canWalk && isHeadBlockedAhead(level, player);
 			boolean dangerous = cfg.autoMineAvoidHazards && canWalk
 					&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
 			if (dangerous) {
@@ -1215,9 +1370,14 @@ public final class AutoMiner {
 				state = State.HAZARD;
 				return;
 			}
-			boolean sprint = canWalk && shouldSprint(player, pos);
-			pendingInput = new Input(canWalk, false, false, false,
-					blocked, false, sprint);
+			// Same head-block / grounded-jump gating as walkTowardTarget — without
+			// these the "approach an out-of-reach mining target" path would queue
+			// jumps mid-air and walk into walls that the head doesn't fit through.
+			boolean wantForward = canWalk && !headBlocked;
+			boolean wantJump = (blocked && !headBlocked) && grounded;
+			boolean sprint = wantForward && shouldSprint(player, pos);
+			pendingInput = new Input(wantForward, false, false, false,
+					wantJump, false, sprint);
 			if (miningTarget != null) {
 				gm.stopDestroyBlock();
 				miningTarget = null;
@@ -1310,6 +1470,16 @@ public final class AutoMiner {
 			gm.stopDestroyBlock();
 		}
 		miningTarget = null;
+		// Pick-up window only makes sense while the autominer is actively mining.
+		// If we surrendered control (screen opened, player died, toggled off) we
+		// shouldn't quietly come back into "PICKUP" state on the next eligible
+		// tick — let the next break re-arm it explicitly.
+		pickupUntilTick = 0;
+		gapJumpLockedDir = null;
+		gapJumpLockedUntilTick = 0;
+		pendingBfsWalkDir = null;
+		stepCommitDir = null;
+		stepCommitStartBlock = null;
 	}
 
 	/* ===== combat ===== */
@@ -1348,8 +1518,12 @@ public final class AutoMiner {
 	 * to step into lava / off cliffs the same way {@link #walkTowardTarget} does.
 	 * Doesn't touch mining state — the caller must already have stopped any in-
 	 * progress break.
+	 *
+	 * <p>Returns {@code false} when the drop is unreachable from the current
+	 * position (hazard ahead or head blocked) so the caller can abort the pickup
+	 * window instead of indefinitely sneaking at the edge of a hazard.
 	 */
-	private static void walkTowardEntity(LocalPlayer player, ClientLevel level,
+	private static boolean walkTowardEntity(LocalPlayer player, ClientLevel level,
 										   Entity drop, SearchConfig cfg) {
 		double dx = drop.getX() - player.getX();
 		double dz = drop.getZ() - player.getZ();
@@ -1365,18 +1539,28 @@ public final class AutoMiner {
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
 		boolean facing = Math.abs(yawErr) <= WALK_AIM_DEG;
-		boolean dangerous = cfg.autoMineAvoidHazards
-				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
-		boolean blockedFwd = isBlockedAhead(level, player);
+		// Cardinal-aware hazard / blocked probes, same reasoning as walkTowardTarget.
+		boolean dangerous = cfg.autoMineAvoidHazards && facing
+				&& isCardinalDangerous(level, player, cardinal, cfg.autoMineSafeFallBlocks);
+		boolean blockedFwd = facing && isBlockedAheadCardinal(level, player, cardinal);
+		boolean headBlocked = facing && isHeadBlockedAheadCardinal(level, player, cardinal);
+		boolean grounded = isGrounded(player);
 
+		boolean wantForward = facing && !dangerous && !headBlocked;
+		boolean wantJump = wantForward && blockedFwd && grounded;
 		pendingInput = new Input(
-				/* forward */ facing && !dangerous,
+				/* forward */ wantForward,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
-				/* jump */ facing && blockedFwd && !dangerous,
+				/* jump */ wantJump,
 				/* shift */ dangerous,
 				/* sprint */ false);
+
+		// Return false → tell the caller this drop is not reachable from here, so
+		// the pickup window gets cancelled and the autominer resumes selecting a
+		// new ore target instead of looping forever next to an unreachable drop.
+		return !dangerous && !headBlocked;
 	}
 
 	private static LivingEntity findThreateningMob(ClientLevel level, LocalPlayer player, float maxRange) {
@@ -1438,14 +1622,20 @@ public final class AutoMiner {
 		double dSq = mob.distanceToSqr(player);
 		boolean inMelee = dSq <= MELEE_REACH * MELEE_REACH;
 
-		// Stand still, no sneak. Approach with forward impulse if out of reach.
+		// Approach with forward impulse if out of reach — but DON'T run into lava
+		// or off a cliff chasing the mob. The hazard probe uses the player's
+		// current yaw because we're aimed directly at the mob (no cardinal snap).
+		boolean facing = Math.abs(yawErr) <= WALK_AIM_DEG;
+		boolean combatHazard = cfg.autoMineAvoidHazards && facing
+				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		boolean wantApproach = !inMelee && facing && !combatHazard;
 		pendingInput = new Input(
-				/* forward */ !inMelee && Math.abs(yawErr) <= WALK_AIM_DEG,
+				/* forward */ wantApproach,
 				/* backward */ false,
 				/* left */ false,
 				/* right */ false,
 				/* jump */ false,
-				/* shift */ false,
+				/* shift */ combatHazard,
 				/* sprint */ false);
 
 		state = State.COMBAT;
@@ -1810,6 +2000,71 @@ public final class AutoMiner {
 			return !s.getCollisionShape(level, feet).isEmpty();
 		} catch (Throwable t) {
 			SearchMod.LOGGER.debug("isBlockedAhead failed", t);
+			return false;
+		}
+	}
+
+	/**
+	 * Cardinal-aware variant of {@link #isBlockedAhead}: samples the feet-level
+	 * block one step in {@code cardinal} from the player's current position
+	 * instead of using the player's (possibly mid-rotation) yaw. This is the
+	 * authoritative probe when the walker has a known cardinal goal — using yaw
+	 * during the rotation transient can sample a block diagonal from where we
+	 * intend to step.
+	 */
+	private static boolean isBlockedAheadCardinal(ClientLevel level, LocalPlayer player, Direction cardinal) {
+		BlockPos feet = BlockPos.containing(
+				player.getX() + cardinal.getStepX(),
+				player.getY() + 0.2,
+				player.getZ() + cardinal.getStepZ());
+		try {
+			BlockState s = level.getBlockState(feet);
+			if (s.isAir()) return false;
+			return !s.getCollisionShape(level, feet).isEmpty();
+		} catch (Throwable t) {
+			SearchMod.LOGGER.debug("isBlockedAheadCardinal failed", t);
+			return false;
+		}
+	}
+
+	/**
+	 * True if the block directly in front of the player at HEAD level is solid.
+	 * This is the "1-block hole in a wall" detector: if the feet square is open
+	 * but the head square is blocked, the player physically can't enter that
+	 * tile (their 2-block-tall hitbox doesn't fit). Walking forward there just
+	 * stalls them at the edge until the head obstacle is mined.
+	 */
+	private static boolean isHeadBlockedAhead(ClientLevel level, LocalPlayer player) {
+		double yaw = Math.toRadians(player.getYRot());
+		double fx = -Math.sin(yaw);
+		double fz = Math.cos(yaw);
+		BlockPos head = BlockPos.containing(player.getX() + fx, player.getY() + 1.2, player.getZ() + fz);
+		try {
+			BlockState s = level.getBlockState(head);
+			if (s.isAir()) return false;
+			return !s.getCollisionShape(level, head).isEmpty();
+		} catch (Throwable t) {
+			SearchMod.LOGGER.debug("isHeadBlockedAhead failed", t);
+			return false;
+		}
+	}
+
+	/**
+	 * Cardinal-aware variant of {@link #isHeadBlockedAhead}: samples the
+	 * head-level block one step in {@code cardinal} from the player's current
+	 * position. Same rationale as {@link #isBlockedAheadCardinal}.
+	 */
+	private static boolean isHeadBlockedAheadCardinal(ClientLevel level, LocalPlayer player, Direction cardinal) {
+		BlockPos head = BlockPos.containing(
+				player.getX() + cardinal.getStepX(),
+				player.getY() + 1.2,
+				player.getZ() + cardinal.getStepZ());
+		try {
+			BlockState s = level.getBlockState(head);
+			if (s.isAir()) return false;
+			return !s.getCollisionShape(level, head).isEmpty();
+		} catch (Throwable t) {
+			SearchMod.LOGGER.debug("isHeadBlockedAheadCardinal failed", t);
 			return false;
 		}
 	}
