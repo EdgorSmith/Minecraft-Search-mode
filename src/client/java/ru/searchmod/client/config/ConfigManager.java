@@ -35,6 +35,12 @@ public final class ConfigManager {
 					if (CONFIG.selectedEntities == null) CONFIG.selectedEntities = new java.util.LinkedHashSet<>();
 					if (CONFIG.blockColorOverrides == null) CONFIG.blockColorOverrides = new java.util.HashMap<>();
 					if (CONFIG.entityColorOverrides == null) CONFIG.entityColorOverrides = new java.util.HashMap<>();
+				// Both tool-related options are now permanently enabled (their GUI
+				// toggles were removed). Force them on at load so existing configs
+				// where the user previously turned them off don't permanently
+				// disable per-block tool selection.
+				CONFIG.autoMineUseFullInventory = true;
+				CONFIG.autoMinePerBlockTool = true;
 			} else {
 				CONFIG = SearchConfig.withDefaults();
 				save();

@@ -54,8 +54,10 @@ public class SearchScreen extends Screen {
 	private static final int W = 260;
 	/** Panel height with the AutoMiner sub-menu collapsed. */
 	private static final int H_BASE = 264;
-	/** Panel height when the AutoMiner sub-menu is expanded — room for 3 sub-rows. */
-	private static final int H_EXPANDED = H_BASE + 56;
+	/** Panel height when the AutoMiner sub-menu is expanded — room for the
+	 *  Speed label + slider (2 sub-rows). The tool toggles that used to take
+	 *  the 3rd row were removed; both are now permanently on. */
+	private static final int H_EXPANDED = H_BASE + 38;
 	private static final int TITLE_H = 16;
 	private static final int TAB_H = 16;
 	private static final int ROW_H = 14;
@@ -106,8 +108,11 @@ public class SearchScreen extends Screen {
 	private static final int SETTINGS_ROW_H = 18;
 	/** Number of toggle rows in the SETTINGS tab (the always-visible ones). */
 	private static final int SETTINGS_TOGGLE_COUNT = 5;
-	/** Extra rows added when the AutoMiner sub-menu is expanded. */
-	private static final int SUBMENU_ROW_COUNT = 3;
+	/** Extra rows added when the AutoMiner sub-menu is expanded.
+	 *  Row 0 = "Speed:" label, Row 1 = slider widget. The two tool toggles
+	 *  (Per-block tool, Full inventory tool swap) used to live here but were
+	 *  removed — both are now permanently enabled. */
+	private static final int SUBMENU_ROW_COUNT = 2;
 
 	private int panelX;
 	private int panelY;
@@ -176,10 +181,12 @@ public class SearchScreen extends Screen {
 	private int scanRadiusSliderDy() { return scanRadiusLabelDy() + 10; }
 	private int selectedStatusDy()   { return scanRadiusSliderDy() + 22; }
 
-	/** Y offset of the SPEED slider inside the autoMine sub-menu (1st sub-row). */
+	/** Y offset of the SPEED slider inside the autoMine sub-menu — placed on
+	 *  the second sub-row so the "Speed:" label on the first sub-row no longer
+	 *  overlaps the slider track. */
 	private int submenuSpeedDy() {
 		int row = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT;
-		return row + 2;
+		return row + SETTINGS_ROW_H + 2;
 	}
 
 	@Override
@@ -389,13 +396,10 @@ public class SearchScreen extends Screen {
 
 		if (cfg.autoMineMenuExpanded) {
 			int subStartY = cy + row * SETTINGS_TOGGLE_COUNT;
-			int speedY = subStartY;
-			g.drawString(this.font, "  Speed: " + speedPresetName(cfg.autoMineSpeedPreset),
-					cx + 4, speedY + 3, TEXT_PRIMARY, false);
-			int subToggleY1 = subStartY + row;
-			int subToggleY2 = subStartY + row * 2;
-			drawToggleRow(g, cx + 8, subToggleY1, mx, my, "Full inventory tool swap", cfg.autoMineUseFullInventory);
-			drawToggleRow(g, cx + 8, subToggleY2, mx, my, "Per-block tool", cfg.autoMinePerBlockTool);
+			g.drawString(this.font, "Speed: " + speedPresetName(cfg.autoMineSpeedPreset),
+					cx + 12, subStartY + 3, TEXT_PRIMARY, false);
+			// The slider itself lives one row below (see submenuSpeedDy) so the
+			// label above doesn't overlap the slider track.
 		}
 
 		String limitTxt = cfg.limit > 0 ? ("Limit: " + cfg.limit) : "Limit: UNLIMITED";
@@ -1050,21 +1054,10 @@ public class SearchScreen extends Screen {
 			ConfigManager.save();
 			return true;
 		}
-		if (cfg.autoMineMenuExpanded) {
-			int subStartY = cy + row * SETTINGS_TOGGLE_COUNT;
-			int subToggleY1 = subStartY + row;
-			int subToggleY2 = subStartY + row * 2;
-			if (inside(mx, my, cx + 8, subToggleY1, W - 32, 14)) {
-				cfg.autoMineUseFullInventory = !cfg.autoMineUseFullInventory;
-				ConfigManager.save();
-				return true;
-			}
-			if (inside(mx, my, cx + 8, subToggleY2, W - 32, 14)) {
-				cfg.autoMinePerBlockTool = !cfg.autoMinePerBlockTool;
-				ConfigManager.save();
-				return true;
-			}
-		}
+		// Tool toggles ("Full inventory tool swap", "Per-block tool") used to
+		// be here — removed by user request, both are now permanently on
+		// (forced true in ConfigManager.load).
+
 		int ubx = panelX + 12;
 		int uby = panelY + TITLE_H + TAB_H + unlimitedDy();
 		int ubw = (W - 24);
