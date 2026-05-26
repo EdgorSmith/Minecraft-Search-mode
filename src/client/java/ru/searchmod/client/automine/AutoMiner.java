@@ -25,6 +25,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -40,6 +41,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -423,10 +425,18 @@ public final class AutoMiner {
 		// nearest-first so the first surviving entry is the best by Euclidean distance.
 		// Lava check is fresh here (not cached) because we want correct answers when
 		// scanning fresh candidates — the cache only short-circuits the active target.
+		//
+		// {@code isStillSelected} is also fresh here: the scan result is up to ~1s
+		// stale, so right after a break it can still list the just-broken position
+		// (now air). Without this check the fallback would happily return that air
+		// position, the bot would aim at nothing, get stuck-detected, blacklist it,
+		// and only THEN pick the next crop — the visible "long collection time" on
+		// dense crop fields.
 		for (ScanResult.BlockTarget bt : result.blocks) {
 			BlockPos p = bt.pos();
 			if (isBlacklisted(p)) continue;
 			if (cfg.autoMineLavaCheckRadius > 0 && hasLavaNearby(level, p, cfg.autoMineLavaCheckRadius)) continue;
+			if (!isStillSelected(level, p, cfg)) continue;
 			return p;
 		}
 		return null;
@@ -1480,13 +1490,21 @@ public final class AutoMiner {
 	 * the player. Skips items that are no longer alive (despawned / picked up). Used
 	 * by the auto-pickup detour so we can walk over to the drops the autominer just
 	 * produced. {@code null} = nothing worth detouring for.
+	 *
+	 * <p>Uses the level's typed AABB query rather than iterating
+	 * {@code entitiesForRendering()} — the latter walks every visible entity
+	 * (mobs, players, projectiles, xp orbs, item frames…) every call, while the
+	 * typed query uses MC's per-section entity index and only returns items
+	 * already inside the search box. Significant on entity-heavy worlds.
 	 */
 	private static ItemEntity findNearestDrop(ClientLevel level, LocalPlayer player, float maxRange) {
+		AABB box = player.getBoundingBox().inflate(maxRange);
+		List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, box, ItemEntity::isAlive);
 		double maxSq = maxRange * maxRange;
 		ItemEntity best = null;
 		double bestSq = Double.MAX_VALUE;
-		for (Entity e : level.entitiesForRendering()) {
-			if (!(e instanceof ItemEntity it) || !it.isAlive()) continue;
+		for (int i = 0, n = items.size(); i < n; i++) {
+			ItemEntity it = items.get(i);
 			double dSq = it.distanceToSqr(player);
 			if (dSq > maxSq) continue;
 			if (dSq < bestSq) {
@@ -1602,13 +1620,17 @@ public final class AutoMiner {
 	 * "so far closest" candidate (typically O(log N)), not every entity.
 	 */
 	private static LivingEntity findThreateningMob(ClientLevel level, LocalPlayer player, float maxRange) {
+		// Same typed-AABB optimization as findNearestDrop: only walk hostile
+		// LivingEntities that actually live in the combat-range box, not the
+		// whole rendered-entity list.
+		AABB box = player.getBoundingBox().inflate(maxRange);
+		List<LivingEntity> candidates = level.getEntitiesOfClass(LivingEntity.class, box,
+				le -> le.isAlive() && le != player && le instanceof Enemy);
 		double maxSq = maxRange * maxRange;
 		LivingEntity best = null;
 		double bestSq = Double.MAX_VALUE;
-		for (Entity e : level.entitiesForRendering()) {
-			if (!(e instanceof LivingEntity le) || !le.isAlive()) continue;
-			if (!(le instanceof Enemy)) continue;
-			if (le == player) continue;
+		for (int i = 0, n = candidates.size(); i < n; i++) {
+			LivingEntity le = candidates.get(i);
 			double dSq = le.distanceToSqr(player);
 			if (dSq > maxSq) continue;
 			if (dSq >= bestSq) continue;
