@@ -28,6 +28,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import ru.searchmod.SearchMod;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
@@ -307,29 +308,42 @@ public final class AutoMiner {
 			cachedThreat = null;
 		}
 
+		// Pick the best safe target out of the scan results.
+		BlockPos targetPos = selectTarget(level, player, cfg);
+
 		// Auto-pickup window: for PICKUP_WINDOW_TICKS after each successful break,
-		// detour to any drop within autoMinePickupRadius. Mining resumes the moment
-		// no drop is in range or the window expires. Pure walking — vanilla pickup
-		// radius (~1.5 blocks) does the actual collection.
+		// detour to any drop within autoMinePickupRadius. We skip the detour when
+		// the next ore target is closer than the drop — walking to mine the next
+		// ore moves the bot through the drop's vanilla 1.5-block magnet range
+		// anyway, so the explicit detour was just adding ticks and a stiff
+		// cardinal turn between every crop on dense farms. User-visible fix for
+		// "долго собирал урожай".
 		if (cfg.autoMinePickupItems && tickCounter < pickupUntilTick) {
 			ItemEntity drop = findNearestDrop(level, player, cfg.autoMinePickupRadius);
 			if (drop != null) {
-				// walkTowardEntity returns true while we're actively detouring; if it
-				// returns false the drop is unreachable (hazard / fall blocks our
-				// step) — abort the pickup window so we don't loop forever sneaking
-				// at the edge of a lava lake while a drop lingers in the lake.
-				boolean ok = walkTowardEntity(player, level, drop, cfg);
-				if (!ok) {
-					pickupUntilTick = 0;
-				} else {
-					state = State.PICKUP;
-					return;
+				boolean preferOreOverDrop = false;
+				if (targetPos != null) {
+					double targetDistSq = player.distanceToSqr(
+							targetPos.getX() + 0.5,
+							targetPos.getY() + 0.5,
+							targetPos.getZ() + 0.5);
+					preferOreOverDrop = targetDistSq < drop.distanceToSqr(player);
+				}
+				if (!preferOreOverDrop) {
+					// walkTowardEntity returns true while we're actively detouring; if it
+					// returns false the drop is unreachable (hazard / fall blocks our
+					// step) — abort the pickup window so we don't loop forever sneaking
+					// at the edge of a lava lake while a drop lingers in the lake.
+					boolean ok = walkTowardEntity(player, level, drop, cfg);
+					if (!ok) {
+						pickupUntilTick = 0;
+					} else {
+						state = State.PICKUP;
+						return;
+					}
 				}
 			}
 		}
-
-		// Pick the best safe target out of the scan results.
-		BlockPos targetPos = selectTarget(level, player, cfg);
 
 		if (targetPos == null) {
 			// No safe target — idle. The scanner runs every ~1s so we'll re-evaluate soon.
@@ -1484,11 +1498,18 @@ public final class AutoMiner {
 	}
 
 	/**
-	 * Walk toward a non-block entity (currently used for dropped items). Picks the
-	 * cardinal closest to the entity, rotates toward it, presses forward. Refuses
-	 * to step into lava / off cliffs the same way {@link #walkTowardTarget} does.
-	 * Doesn't touch mining state — the caller must already have stopped any in-
-	 * progress break.
+	 * Walk toward a non-block entity (currently used for dropped items). Rotates
+	 * to face the entity directly (NOT cardinal-snapped) and presses forward at
+	 * sprint speed. Refuses to step into lava / off cliffs the same way
+	 * {@link #walkTowardTarget} does. Doesn't touch mining state — the caller
+	 * must already have stopped any in-progress break.
+	 *
+	 * <p>Direct-yaw vs cardinal-snap matters: drops bounce off-center after the
+	 * crop breaks, so an east-of-player drop is often slightly N or S of the
+	 * E/W axis. Cardinal-snap would flip 90° back and forth as the player
+	 * crossed each axis, and the bot would zigzag past the drop without
+	 * touching it. Direct yaw walks in a straight line until vanilla's 1.5-
+	 * block pickup magnet grabs the drop.
 	 *
 	 * <p>Returns {@code false} when the drop is unreachable from the current
 	 * position (hazard ahead or head blocked) so the caller can abort the pickup
@@ -1496,25 +1517,22 @@ public final class AutoMiner {
 	 */
 	private static boolean walkTowardEntity(LocalPlayer player, ClientLevel level,
 										   Entity drop, SearchConfig cfg) {
-		double dx = drop.getX() - player.getX();
-		double dz = drop.getZ() - player.getZ();
-		Direction cardinal;
-		if (Math.abs(dx) > Math.abs(dz)) {
-			cardinal = dx > 0 ? Direction.EAST : Direction.WEST;
-		} else {
-			cardinal = dz > 0 ? Direction.SOUTH : Direction.NORTH;
-		}
-		float wantYaw = cardinalYaw(cardinal);
-		float wantPitch = pitchTo(player.getEyePosition(), drop.position());
+		// Direct yaw at the drop, NOT a cardinal snap. The previous cardinal-snap
+		// version flipped 90° every time the player crossed the drop's E/W vs N/S
+		// axis, so the bot zigzagged past off-cardinal drops instead of walking
+		// straight to them — user-visible as "долго собирал урожай".
+		Vec3 eye = player.getEyePosition();
+		Vec3 dropPos = drop.position();
+		float wantYaw = yawTo(eye, dropPos);
+		float wantPitch = pitchTo(eye, dropPos);
 		applyHumanRotation(player, wantYaw, wantPitch, cfg);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
 		boolean facing = Math.abs(yawErr) <= WALK_AIM_DEG;
-		// Cardinal-aware hazard / blocked probes, same reasoning as walkTowardTarget.
 		boolean dangerous = cfg.autoMineAvoidHazards && facing
-				&& isCardinalDangerous(level, player, cardinal, cfg.autoMineSafeFallBlocks);
-		boolean blockedFwd = facing && isBlockedAheadCardinal(level, player, cardinal);
-		boolean headBlocked = facing && isHeadBlockedAheadCardinal(level, player, cardinal);
+				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		boolean blockedFwd = facing && isBlockedAhead(level, player);
+		boolean headBlocked = facing && isHeadBlockedAhead(level, player);
 		boolean grounded = isGrounded(player);
 
 		boolean wantForward = facing && !dangerous && !headBlocked;
@@ -1526,7 +1544,7 @@ public final class AutoMiner {
 				/* right */ false,
 				/* jump */ wantJump,
 				/* shift */ dangerous,
-				/* sprint */ false);
+				/* sprint */ wantForward);
 
 		// Return false → tell the caller this drop is not reachable from here, so
 		// the pickup window gets cancelled and the autominer resumes selecting a
@@ -2002,20 +2020,40 @@ public final class AutoMiner {
 		return v;
 	}
 
-	/** True if the block directly in front of the player at feet level is solid (needs a jump). */
+	/** Vanilla {@code Player} step height — the player auto-steps over anything
+	 *  shorter than this without needing a jump. Used by the blocked-ahead probes
+	 *  to avoid spurious jumps over slabs, snow layers, dirt paths and similar
+	 *  partial-height blocks, which made the bot "подпрыгивал местами зачем то".
+	 *  (Player.maxUpStep() defaults to 0.6f in vanilla 1.21; we hardcode it here
+	 *  to avoid relying on a deprecated accessor.) */
+	private static final double STEP_HEIGHT = 0.6;
+
+	/** True if the block ahead of {@code feet} has a collision top tall enough
+	 *  that the player can't just step over it (i.e. requires a jump). Half-
+	 *  slabs, snow_layer, dirt_path, lily_pad, carpets, etc. return false. */
+	private static boolean needsJumpOver(ClientLevel level, BlockPos feet, LocalPlayer player) {
+		try {
+			BlockState s = level.getBlockState(feet);
+			if (s.isAir()) return false;
+			VoxelShape shape = s.getCollisionShape(level, feet);
+			if (shape.isEmpty()) return false;
+			double topY = feet.getY() + shape.max(Direction.Axis.Y);
+			return topY > player.getY() + STEP_HEIGHT;
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/** True if the block directly in front of the player at feet level needs a
+	 *  jump to clear (collision shape taller than {@link #STEP_HEIGHT}). Anything
+	 *  shorter the player auto-steps over — jumping there just wastes ticks and
+	 *  looks like the bot is hopping in place on a flat field. */
 	private static boolean isBlockedAhead(ClientLevel level, LocalPlayer player) {
 		double yaw = Math.toRadians(player.getYRot());
 		double fx = -Math.sin(yaw);
 		double fz = Math.cos(yaw);
 		BlockPos feet = BlockPos.containing(player.getX() + fx, player.getY() + 0.2, player.getZ() + fz);
-		try {
-			BlockState s = level.getBlockState(feet);
-			if (s.isAir()) return false;
-			return !s.getCollisionShape(level, feet).isEmpty();
-		} catch (Throwable t) {
-			SearchMod.LOGGER.debug("isBlockedAhead failed", t);
-			return false;
-		}
+		return needsJumpOver(level, feet, player);
 	}
 
 	/**
@@ -2024,21 +2062,14 @@ public final class AutoMiner {
 	 * instead of using the player's (possibly mid-rotation) yaw. This is the
 	 * authoritative probe when the walker has a known cardinal goal — using yaw
 	 * during the rotation transient can sample a block diagonal from where we
-	 * intend to step.
+	 * intend to step. Same step-height filter as {@link #isBlockedAhead}.
 	 */
 	private static boolean isBlockedAheadCardinal(ClientLevel level, LocalPlayer player, Direction cardinal) {
 		BlockPos feet = BlockPos.containing(
 				player.getX() + cardinal.getStepX(),
 				player.getY() + 0.2,
 				player.getZ() + cardinal.getStepZ());
-		try {
-			BlockState s = level.getBlockState(feet);
-			if (s.isAir()) return false;
-			return !s.getCollisionShape(level, feet).isEmpty();
-		} catch (Throwable t) {
-			SearchMod.LOGGER.debug("isBlockedAheadCardinal failed", t);
-			return false;
-		}
+		return needsJumpOver(level, feet, player);
 	}
 
 	/**
