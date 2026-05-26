@@ -49,7 +49,7 @@ public final class SearchScanner {
 	/** Hard guard against pathological selections (e.g. selecting "minecraft:stone"). */
 	public static final int ABSOLUTE_HARD_CAP = 10_000;
 	/** Upper bound on chunk-radius for blocks regardless of render distance. */
-	public static final int MAX_BLOCK_SCAN_RADIUS = 16;
+	public static final int MAX_BLOCK_SCAN_RADIUS = 32;
 	/** Tiny inflate so outlines sit just outside the block faces. */
 	private static final double BLOCK_BOX_INFLATE = 0.002;
 

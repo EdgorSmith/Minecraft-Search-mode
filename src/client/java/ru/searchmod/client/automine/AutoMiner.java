@@ -16,7 +16,6 @@ import net.minecraft.tags.TagKey;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Input;
@@ -138,6 +137,10 @@ public final class AutoMiner {
 	private static final int PICKUP_WINDOW_TICKS = 200;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
+	/** Tick at which the last full {@link #findThreateningMob} pass ran. */
+	private static int lastThreatScanTick = -1000;
+	/** Cached threat-scan result for re-use within {@link #THREAT_SCAN_PERIOD_TICKS}. */
+	private static LivingEntity cachedThreat = null;
 
 	/* ===== per-tick caches ===== */
 	/** TTL (ticks) for the lava-near-active-target check. Worlds don't fill with lava that fast. */
@@ -148,6 +151,11 @@ public final class AutoMiner {
 	private static final int BLACKLIST_SWEEP_PERIOD_TICKS = 20;
 	/** Re-verify {@link #isStillSelected} on the active target every Nth tick — block IDs don't change fast. */
 	private static final int STILL_SELECTED_RECHECK_PERIOD_TICKS = 10;
+	/** Re-run {@link #findThreateningMob} (full entity-list iteration + LoS raycast)
+	 *  at most every Nth tick when nothing is currently engaging us. Three ticks =
+	 *  150ms reaction latency, well below human perception, but cuts the cost of
+	 *  scanning level.entitiesForRendering() to 1/3 in entity-heavy scenes. */
+	private static final int THREAT_SCAN_PERIOD_TICKS = 3;
 
 	/** Last lava-near result for {@link #activeOreTarget} (true=hazard). */
 	private static boolean lavaCacheValue = false;
@@ -281,15 +289,22 @@ public final class AutoMiner {
 		// is not.
 		if ((tickCounter % BLACKLIST_SWEEP_PERIOD_TICKS) == 0) expireBlacklist();
 
-		// Self-defense — if a hostile mob is close, drop everything and fight first.
+		// Self-defense — if a hostile mob is close AND visible, drop everything and
+		// fight first. The full entity-list scan is throttled (see
+		// THREAT_SCAN_PERIOD_TICKS); when an active combatTarget is already engaged
+		// we re-validate it cheaply every tick (alive / in range / still visible)
+		// so combat itself stays at 20 Hz, only the discovery step is throttled.
 		if (cfg.autoMineFight) {
-			LivingEntity threat = findThreateningMob(level, player, cfg.autoMineCombatRange);
+			LivingEntity threat = acquireThreat(level, player, cfg);
 			if (threat != null) {
 				combatTarget = threat;
 				handleCombat(mc, player, level, gm, cfg);
 				return;
 			}
 			combatTarget = null;
+		} else {
+			combatTarget = null;
+			cachedThreat = null;
 		}
 
 		// Auto-pickup window: for PICKUP_WINDOW_TICKS after each successful break,
@@ -1204,8 +1219,8 @@ public final class AutoMiner {
 		// a plain walking jump barely reaches the far edge and the player often
 		// slips back into the hole. So when gapAhead is true (or we're inside the
 		// post-commit lock window) force sprint regardless of preset.
-		boolean sprint = canWalk && (shouldSprint(player, target) || forceSprintBySpeedPreset(cfg))
-				&& !suppressSprintBySpeedPreset(cfg);
+		// Always-fastest profile: sprint whenever we're cleared to walk.
+		boolean sprint = canWalk;
 		if (gapAhead || gapLocked) sprint = canWalk;
 		// Only fire the jump key when actually on the ground — otherwise we either
 		// waste the press (vanilla ignores jump while airborne) or, worse, queue
@@ -1282,60 +1297,13 @@ public final class AutoMiner {
 		}
 	}
 
-	/* ===== speed presets ===== */
-
-	/**
-	 * Map {@link SearchConfig#autoMineSpeedPreset} (0..4) to a yaw-speed multiplier
-	 * that overrides the configured {@code autoMineYawSpeed}. Used by
-	 * {@link #applyHumanRotation} so the camera rotates slower at preset 0 and
-	 * markedly faster at preset 4 without the user having to fiddle with the
-	 * fine-tuning slider.
-	 */
-	private static float speedPresetYaw(SearchConfig cfg) {
-		int p = clamp01234(cfg.autoMineSpeedPreset);
-		float base = Math.max(0.5f, cfg.autoMineYawSpeed);
-		return switch (p) {
-			case 0 -> base * 0.35f;   // very slow camera
-			case 1 -> base * 0.65f;
-			case 2 -> base;            // normal
-			case 3 -> base * 1.6f;
-			case 4 -> base * 2.6f;     // very fast
-			default -> base;
-		};
-	}
-
-	/** True if the speed preset is high enough that we want to sprint even at short distance. */
-	private static boolean forceSprintBySpeedPreset(SearchConfig cfg) {
-		return clamp01234(cfg.autoMineSpeedPreset) >= 4;
-	}
-
-	/** True if the speed preset is so low we don't want to sprint at all. */
-	private static boolean suppressSprintBySpeedPreset(SearchConfig cfg) {
-		return clamp01234(cfg.autoMineSpeedPreset) <= 0;
-	}
-
-	/**
-	 * Map the speed preset to a swing period — at preset 4 we swing every tick
-	 * (looks more frantic), at preset 0 only every 12 ticks. Used by
-	 * {@link #swingIfDue}.
-	 */
-	private static int speedPresetSwingPeriod(SearchConfig cfg) {
-		int p = clamp01234(cfg.autoMineSpeedPreset);
-		return switch (p) {
-			case 0 -> 12;
-			case 1 -> 8;
-			case 2 -> SWING_PERIOD_TICKS; // 6 — vanilla feel
-			case 3 -> 3;
-			case 4 -> 1;
-			default -> SWING_PERIOD_TICKS;
-		};
-	}
-
-	private static int clamp01234(int v) {
-		if (v < 0) return 0;
-		if (v > 4) return 4;
-		return v;
-	}
+	/* ===== speed =====
+	 * The UI no longer exposes a Speed slider — the miner always runs at the
+	 * fastest profile (always sprint, full yaw cap, swing every tick). The old
+	 * speedPresetYaw / forceSprintBySpeedPreset / suppressSprintBySpeedPreset /
+	 * speedPresetSwingPeriod helpers were collapsed into inline constants at
+	 * their call sites; the only remaining knob is {@code cfg.autoMineYawSpeed}
+	 * (per-tick yaw cap, default 45°/tick). */
 
 	/** Aim at the given block and call continueDestroyBlock until it breaks. */
 	private static void mineBlock(LocalPlayer player, ClientLevel level,
@@ -1461,8 +1429,8 @@ public final class AutoMiner {
 	 */
 	private static void swingIfDue(LocalPlayer player, SearchConfig cfg, boolean force) {
 		if (!cfg.autoMineSwingAnimation) return;
-		int period = Math.max(1, speedPresetSwingPeriod(cfg));
-		if (!force && tickCounter - lastSwingTick < period) return;
+		// Always-fastest profile: swing every tick once the animation cooldown elapses.
+		if (!force && tickCounter - lastSwingTick < 1) return;
 		try {
 			player.swing(InteractionHand.MAIN_HAND);
 			lastSwingTick = tickCounter;
@@ -1493,12 +1461,6 @@ public final class AutoMiner {
 
 	/* ===== combat ===== */
 
-	/**
-	 * Locate the closest hostile mob that's a real threat to the player. We consider
-	 * "hostile" = instance of {@link Enemy}, and "threat" = either within close
-	 * proximity OR explicitly targeting the player via {@link Mob#getTarget()}.
-	 * Returns {@code null} if no threats found within {@code maxRange}.
-	 */
 	/**
 	 * Find the closest dropped {@link ItemEntity} within {@code maxRange} blocks of
 	 * the player. Skips items that are no longer alive (despawned / picked up). Used
@@ -1572,6 +1534,55 @@ public final class AutoMiner {
 		return !dangerous && !headBlocked;
 	}
 
+	/**
+	 * Acquire the current combat target. Cheap path first: if there's a previously
+	 * acquired target still alive, in range and visible, keep it (re-running the
+	 * full entity scan would just rediscover the same mob). Otherwise run the
+	 * (throttled) full scan via {@link #findThreateningMob}.
+	 */
+	private static LivingEntity acquireThreat(ClientLevel level, LocalPlayer player, SearchConfig cfg) {
+		float maxRange = cfg.autoMineCombatRange;
+		double maxSq = maxRange * maxRange;
+		LivingEntity prev = combatTarget;
+		if (prev != null && prev.isAlive() && prev.distanceToSqr(player) <= maxSq
+				&& player.hasLineOfSight(prev)) {
+			return prev;
+		}
+		if (tickCounter - lastThreatScanTick < THREAT_SCAN_PERIOD_TICKS) {
+			// Re-use the previous scan result if it's still valid; otherwise return
+			// null and wait for the next scan tick. Validates the cached mob the
+			// same way as a freshly-acquired one.
+			LivingEntity c = cachedThreat;
+			if (c != null && c.isAlive() && c.distanceToSqr(player) <= maxSq
+					&& player.hasLineOfSight(c)) {
+				return c;
+			}
+			return null;
+		}
+		LivingEntity found = findThreateningMob(level, player, maxRange);
+		cachedThreat = found;
+		lastThreatScanTick = tickCounter;
+		return found;
+	}
+
+	/**
+	 * Closest hostile mob inside {@code maxRange} blocks that the player can
+	 * actually see ({@link LivingEntity#hasLineOfSight(Entity)} — the same
+	 * eye-to-eye ClipContext that vanilla mob AI uses). Mobs hidden behind walls
+	 * or inside unbroken caves are ignored so the miner never tries to attack
+	 * something it can't actually hit — matches the user-requested "бьёт мобов
+	 * которых видит и может ударить" semantics.
+	 *
+	 * <p>The previous policy required either {@code mob.getTarget() == player}
+	 * or proximity ≤ 4 blocks; both are dropped now because (a) mob targeting
+	 * is server-side and frequently absent on the client snapshot, and (b)
+	 * proximity alone produced false attacks on mobs sitting just on the other
+	 * side of a thin wall.
+	 *
+	 * <p>Performance note: the {@code dSq >= bestSq} guard runs <em>before</em>
+	 * the LoS raycast, so on a busy mob scene we only raycast each successive
+	 * "so far closest" candidate (typically O(log N)), not every entity.
+	 */
 	private static LivingEntity findThreateningMob(ClientLevel level, LocalPlayer player, float maxRange) {
 		double maxSq = maxRange * maxRange;
 		LivingEntity best = null;
@@ -1579,18 +1590,13 @@ public final class AutoMiner {
 		for (Entity e : level.entitiesForRendering()) {
 			if (!(e instanceof LivingEntity le) || !le.isAlive()) continue;
 			if (!(le instanceof Enemy)) continue;
+			if (le == player) continue;
 			double dSq = le.distanceToSqr(player);
 			if (dSq > maxSq) continue;
-			boolean targetingUs = (le instanceof Mob m) && m.getTarget() == player;
-			// Within 4 blocks any hostile is a threat regardless of getTarget()
-			// (creepers, mob spawners, server-throttled AI all skip the target field
-			// but they will damage us if we stand here).
-			boolean closeEnough = dSq <= 16.0;
-			if (!targetingUs && !closeEnough) continue;
-			if (dSq < bestSq) {
-				bestSq = dSq;
-				best = le;
-			}
+			if (dSq >= bestSq) continue;
+			if (!player.hasLineOfSight(le)) continue;
+			bestSq = dSq;
+			best = le;
 		}
 		return best;
 	}
@@ -1961,10 +1967,9 @@ public final class AutoMiner {
 	 * close — once on-target, the rotation freezes, so the camera no longer shakes.
 	 */
 	private static void applyHumanRotation(LocalPlayer player, float wantYaw, float wantPitch, SearchConfig cfg) {
-		// The speed preset (0..4) is the user-facing knob. The autoMineYawSpeed
-		// number stays as a fine-tuning override but the slider in the GUI
-		// effectively writes to the preset.
-		float yawCap = Math.max(0.5f, speedPresetYaw(cfg));
+		// Per-tick yaw cap from config (default 45°/tick). The lower clamp keeps
+		// rotation moving even if the user manually sets the field to ~0.
+		float yawCap = Math.max(0.5f, cfg.autoMineYawSpeed);
 		float pitchCap = Math.max(0.4f, yawCap * 0.7f);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());

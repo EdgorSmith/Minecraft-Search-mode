@@ -5,7 +5,12 @@
   "name": "Search Mod",
   "description": "Highlights selected blocks and entities. Tracers, draggable settings GUI and AFK auto-miner.",
   "authors": [
-    "rbxfunchik"
+    {
+      "name": "rbxfunchik",
+      "contact": {
+        "homepage": "https://github.com/EdgorSmith"
+      }
+    }
   ],
   "contact": {
     "sources": "https://github.com/EdgorSmith/Minecraft-Search-mode",
