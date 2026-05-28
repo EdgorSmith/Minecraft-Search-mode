@@ -51,11 +51,11 @@ import java.util.Set;
  * recolor specific blocks / entities (tracers + chams).
  */
 public class SearchScreen extends Screen {
-	private static final int W = 260;
+	private static final int W = 290;
 	/** Panel height with the AutoMiner sub-menu collapsed. */
 	private static final int H_BASE = 264;
-	/** Panel height when the AutoMiner sub-menu is expanded — room for 3 sub-rows. */
-	private static final int H_EXPANDED = H_BASE + 56;
+	/** Panel height when the AutoMiner sub-menu is expanded — room for 2 sub-rows. */
+	private static final int H_EXPANDED = H_BASE + 38;
 	private static final int TITLE_H = 16;
 	private static final int TAB_H = 16;
 	private static final int ROW_H = 14;
@@ -106,8 +106,10 @@ public class SearchScreen extends Screen {
 	private static final int SETTINGS_ROW_H = 18;
 	/** Number of toggle rows in the SETTINGS tab (the always-visible ones). */
 	private static final int SETTINGS_TOGGLE_COUNT = 5;
-	/** Extra rows added when the AutoMiner sub-menu is expanded. */
-	private static final int SUBMENU_ROW_COUNT = 3;
+	/** Extra rows added when the AutoMiner sub-menu is expanded.
+	 *  The Speed slider was removed (always-fastest) so only the two tool-swap
+	 *  toggles remain inside the sub-menu. */
+	private static final int SUBMENU_ROW_COUNT = 2;
 
 	private int panelX;
 	private int panelY;
@@ -142,7 +144,6 @@ public class SearchScreen extends Screen {
 	private EditBox searchBox;
 	private LimitSlider limitSlider;
 	private ScanRadiusSlider scanRadiusSlider;
-	private SpeedSlider speedSlider;
 
 	private final List<Item> allBlocks = new ArrayList<>();
 	private final List<Item> allEntities = new ArrayList<>();
@@ -175,12 +176,6 @@ public class SearchScreen extends Screen {
 	private int scanRadiusLabelDy()  { return unlimitedDy() + 28; }
 	private int scanRadiusSliderDy() { return scanRadiusLabelDy() + 10; }
 	private int selectedStatusDy()   { return scanRadiusSliderDy() + 22; }
-
-	/** Y offset of the SPEED slider inside the autoMine sub-menu (1st sub-row). */
-	private int submenuSpeedDy() {
-		int row = 6 + SETTINGS_ROW_H * SETTINGS_TOGGLE_COUNT;
-		return row + 2;
-	}
 
 	@Override
 	protected void init() {
@@ -227,14 +222,6 @@ public class SearchScreen extends Screen {
 				panelX + 12, panelY + TITLE_H + TAB_H + scanRadiusSliderDy(),
 				W - 24, 14, cfg.scanRadius);
 		addRenderableWidget(scanRadiusSlider);
-
-		// Speed slider for the AutoMiner sub-menu. Added unconditionally so its
-		// state survives tab switches; updateWidgetVisibility hides it when the
-		// sub-menu is collapsed (or the SETTINGS tab isn't active).
-		speedSlider = new SpeedSlider(
-				panelX + 22, panelY + TITLE_H + TAB_H + submenuSpeedDy(),
-				W - 34, 14, cfg.autoMineSpeedPreset);
-		addRenderableWidget(speedSlider);
 
 		refreshFilter();
 		updateWidgetVisibility();
@@ -289,9 +276,6 @@ public class SearchScreen extends Screen {
 		limitSlider.active = settingsVisible;
 		scanRadiusSlider.visible = settingsVisible;
 		scanRadiusSlider.active = settingsVisible;
-		boolean submenuVisible = settingsVisible && ConfigManager.get().autoMineMenuExpanded;
-		speedSlider.visible = submenuVisible;
-		speedSlider.active = submenuVisible;
 	}
 
 	private void movePanel(int dx, int dy) {
@@ -309,8 +293,6 @@ public class SearchScreen extends Screen {
 		limitSlider.setY(panelY + TITLE_H + TAB_H + limitSliderDy());
 		scanRadiusSlider.setX(panelX + 12);
 		scanRadiusSlider.setY(panelY + TITLE_H + TAB_H + scanRadiusSliderDy());
-		speedSlider.setX(panelX + 22);
-		speedSlider.setY(panelY + TITLE_H + TAB_H + submenuSpeedDy());
 	}
 
 	@Override
@@ -389,11 +371,8 @@ public class SearchScreen extends Screen {
 
 		if (cfg.autoMineMenuExpanded) {
 			int subStartY = cy + row * SETTINGS_TOGGLE_COUNT;
-			int speedY = subStartY;
-			g.drawString(this.font, "  Speed: " + speedPresetName(cfg.autoMineSpeedPreset),
-					cx + 4, speedY + 3, TEXT_PRIMARY, false);
-			int subToggleY1 = subStartY + row;
-			int subToggleY2 = subStartY + row * 2;
+			int subToggleY1 = subStartY;
+			int subToggleY2 = subStartY + row;
 			drawToggleRow(g, cx + 8, subToggleY1, mx, my, "Full inventory tool swap", cfg.autoMineUseFullInventory);
 			drawToggleRow(g, cx + 8, subToggleY2, mx, my, "Per-block tool", cfg.autoMinePerBlockTool);
 		}
@@ -421,15 +400,50 @@ public class SearchScreen extends Screen {
 				cx, panelY + TITLE_H + TAB_H + selectedStatusDy(), TEXT_SECONDARY, false);
 	}
 
-	private static String speedPresetName(int preset) {
-		return switch (preset) {
-			case 0 -> "Very slow";
-			case 1 -> "Slow";
-			case 2 -> "Normal";
-			case 3 -> "Fast";
-			case 4 -> "Very fast";
-			default -> "?";
-		};
+	/**
+	 * Compose a row label that fits inside {@code maxW} pixels. The default
+	 * format is {@code "Display Name  (id_without_minecraft_prefix)"}; if that
+	 * doesn't fit we drop the id and show just the display name; if even the
+	 * display name overflows we truncate with an ellipsis. The {@code minecraft:}
+	 * namespace prefix is always stripped because every vanilla id has it and
+	 * showing it just eats horizontal space.
+	 */
+	private String fitItemLabel(Item item, int maxW) {
+		String name = item.displayName();
+		String shortId = stripVanillaNamespace(item.id());
+		String full;
+		if (name == null || name.isEmpty()) {
+			full = shortId;
+		} else {
+			full = name + "  (" + shortId + ")";
+		}
+		if (this.font.width(full) <= maxW) return full;
+		// Drop the (id) suffix first — display name alone usually fits and is
+		// what the user actually reads.
+		String nameOnly = (name == null || name.isEmpty()) ? shortId : name;
+		if (this.font.width(nameOnly) <= maxW) return nameOnly;
+		// Still too wide — truncate with an ellipsis instead of clipping mid-word.
+		return ellipsize(nameOnly, maxW);
+	}
+
+	/** Drop the {@code minecraft:} prefix; leave other namespaces (mods) intact. */
+	private static String stripVanillaNamespace(String id) {
+		if (id == null) return "";
+		final String p = "minecraft:";
+		return id.startsWith(p) ? id.substring(p.length()) : id;
+	}
+
+	/** Trim {@code s} so it fits in {@code maxW} pixels, appending an ellipsis.
+	 *  Uses {@link net.minecraft.client.gui.Font#plainSubstrByWidth} instead of a
+	 *  manual character-removal loop — same result but O(1) on the font cache
+	 *  (the loop was O(n) and re-measured the whole string each iteration). */
+	private String ellipsize(String s, int maxW) {
+		String ell = "…";
+		int ellW = this.font.width(ell);
+		if (maxW <= ellW) return ell;
+		String head = this.font.plainSubstrByWidth(s, maxW - ellW);
+		if (head.isEmpty()) return ell;
+		return head + ell;
 	}
 
 	private void drawToggleRow(GuiGraphics g, int x, int y, int mx, int my,
@@ -464,11 +478,8 @@ public class SearchScreen extends Screen {
 			boolean on = sel != null && sel.contains(item.id());
 			g.fill(x0 + 4, ry + 2, x0 + 14, ry + 12, on ? CHECK_ON : CHECK_OFF);
 			g.fill(x0 + 5, ry + 3, x0 + 13, ry + 11, on ? 0xFF66FF66 : 0xFF1A1A22);
-			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
 			int maxW = x1 - (x0 + 18) - 6;
-			while (this.font.width(label) > maxW && label.length() > 4) {
-				label = label.substring(0, label.length() - 2);
-			}
+			String label = fitItemLabel(item, maxW);
 			g.drawString(this.font, label, x0 + 18, ry + 3, TEXT_PRIMARY, false);
 		}
 		g.disableScissor();
@@ -572,11 +583,8 @@ public class SearchScreen extends Screen {
 					swatchHover ? 0xFFCCCCCC : 0xFF000000);
 			g.fill(swatchX, swatchY, swatchX + swatchW, swatchY + swatchH, swatchColor);
 
-			String label = item.displayName().isEmpty() ? item.id() : (item.displayName() + "  (" + item.id() + ")");
 			int maxW = x1 - (x0 + 32) - 6;
-			while (this.font.width(label) > maxW && label.length() > 4) {
-				label = label.substring(0, label.length() - 2);
-			}
+			String label = fitItemLabel(item, maxW);
 			g.drawString(this.font, label, x0 + 32, ry + 3, TEXT_PRIMARY, false);
 		}
 		g.disableScissor();
@@ -895,7 +903,7 @@ public class SearchScreen extends Screen {
 	 *  else in this screen's event chain. Also flags the slider as focused so the
 	 *  subsequent {@code mouseDragged} ticks reach it. */
 	private boolean dispatchSliderClick(MouseButtonEvent ev, double mx, double my) {
-		AbstractSliderButton[] sliders = { limitSlider, scanRadiusSlider, speedSlider };
+		AbstractSliderButton[] sliders = { limitSlider, scanRadiusSlider };
 		for (AbstractSliderButton s : sliders) {
 			if (s == null || !s.active || !s.visible) continue;
 			if (!s.isMouseOver(mx, my)) continue;
@@ -1052,8 +1060,8 @@ public class SearchScreen extends Screen {
 		}
 		if (cfg.autoMineMenuExpanded) {
 			int subStartY = cy + row * SETTINGS_TOGGLE_COUNT;
-			int subToggleY1 = subStartY + row;
-			int subToggleY2 = subStartY + row * 2;
+			int subToggleY1 = subStartY;
+			int subToggleY2 = subStartY + row;
 			if (inside(mx, my, cx + 8, subToggleY1, W - 32, 14)) {
 				cfg.autoMineUseFullInventory = !cfg.autoMineUseFullInventory;
 				ConfigManager.save();
@@ -1315,10 +1323,12 @@ public class SearchScreen extends Screen {
 		return mx >= x && mx < x + w && my >= y && my < y + h;
 	}
 
-	/** Slider 1..16 controlling SearchConfig.scanRadius (chunks). */
+	/** Slider 1..32 controlling SearchConfig.scanRadius (chunks). The configured
+	 *  radius is further capped by the client's effective render distance and by
+	 *  {@link ru.searchmod.client.scan.SearchScanner#MAX_BLOCK_SCAN_RADIUS}. */
 	private static class ScanRadiusSlider extends AbstractSliderButton {
 		private static final int MIN_CHUNKS = 1;
-		private static final int MAX_CHUNKS = 16;
+		private static final int MAX_CHUNKS = 32;
 
 		ScanRadiusSlider(int x, int y, int width, int height, int currentChunks) {
 			super(x, y, width, height, Component.literal("Chunks"),
@@ -1385,34 +1395,4 @@ public class SearchScreen extends Screen {
 		}
 	}
 
-	/** Slider 0..4 controlling SearchConfig.autoMineSpeedPreset. */
-	private static class SpeedSlider extends AbstractSliderButton {
-		SpeedSlider(int x, int y, int width, int height, int currentPreset) {
-			super(x, y, width, height, Component.literal("Speed"),
-					toSlider(currentPreset));
-			updateMessage();
-		}
-
-		private static double toSlider(int v) {
-			int c = Math.max(0, Math.min(4, v));
-			return c / 4.0;
-		}
-
-		private static int fromSlider(double s) {
-			int c = (int) Math.round(s * 4.0);
-			return Math.max(0, Math.min(4, c));
-		}
-
-		@Override
-		protected void updateMessage() {
-			this.setMessage(Component.literal(speedPresetName(fromSlider(this.value))));
-		}
-
-		@Override
-		protected void applyValue() {
-			SearchConfig cfg = ConfigManager.get();
-			cfg.autoMineSpeedPreset = fromSlider(this.value);
-			ConfigManager.save();
-		}
-	}
 }

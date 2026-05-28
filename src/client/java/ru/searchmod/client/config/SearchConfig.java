@@ -54,10 +54,12 @@ public class SearchConfig {
 	public boolean autoMineHumanize = false;
 	/**
 	 * Max yaw delta (degrees) the autominer is allowed to apply per client tick.
-	 * Capped to keep rotation human-paced. Pitch uses {@code yawSpeed * 0.7}.
-	 * <p>12°/tick = 240°/sec at 20 tps — fast but smooth, no visible snapping.
+	 * Capped to keep rotation believable. Pitch uses {@code yawSpeed * 0.7}.
+	 * <p>45°/tick = 900°/sec at 20 tps — very fast aim acquisition so the miner
+	 * spends almost no time rotating before it can start breaking. The UI no
+	 * longer exposes a Speed slider; this value alone drives the per-tick cap.
 	 */
-	public float autoMineYawSpeed = 12.0f;
+	public float autoMineYawSpeed = 45.0f;
 	/** Switch to next pickaxe in the hotbar when the current main-hand item is not a pickaxe. */
 	public boolean autoMineAutoSwapPick = true;
 	/**
@@ -67,13 +69,20 @@ public class SearchConfig {
 	 */
 	public float autoMineReach = 4.5f;
 	/**
-	 * If true, the autominer pauses mining and fights back when a hostile mob gets
-	 * within {@link #autoMineCombatRange} blocks: smoothly turns toward the mob,
-	 * switches to the best sword in the hotbar, and attacks on the regular attack
-	 * cooldown until the mob dies / flees, then resumes mining.
+	 * If true, the autominer pauses mining and fights back hostile mobs that are
+	 * within {@link #autoMineCombatRange} blocks AND visible to the player
+	 * (line-of-sight test). Mobs behind walls / hidden are ignored so the
+	 * miner doesn't try to attack things it can't actually hit. Once a
+	 * visible mob is acquired the miner smoothly turns toward it, switches to
+	 * the best sword in the hotbar, walks into melee reach, and swings on the
+	 * regular attack cooldown until the mob dies / hides, then resumes mining.
 	 */
 	public boolean autoMineFight = true;
-	/** Distance (blocks) at which a hostile mob becomes a fight target. */
+	/**
+	 * Distance (blocks) within which a visible hostile mob becomes a fight target.
+	 * 8.0 = covers vanilla aggro range of the common hostiles while keeping the
+	 * miner from chasing mobs across the room.
+	 */
 	public float autoMineCombatRange = 8.0f;
 	/** If true, the autominer refuses to walk into lava or off ledges that would cause fall damage. */
 	public boolean autoMineAvoidHazards = true;
@@ -135,13 +144,6 @@ public class SearchConfig {
 	 */
 	public float autoMinePickupRadius = 6.0f;
 
-	/**
-	 * Speed preset for the AutoMiner. 0 = slowest (gentle camera, no sprint),
-	 * 4 = fastest (fast camera, always sprint). Drives {@code autoMineYawSpeed} and
-	 * sprint behavior — the dedicated yaw-speed field is kept as a fine-tuning
-	 * override but the slider in the GUI writes to this preset.
-	 */
-	public int autoMineSpeedPreset = 2;
 	/**
 	 * If true, the autominer will look at the entire player inventory (not just the
 	 * hotbar) for the right tool, and swap it into the hotbar when needed. The swap

@@ -48,8 +48,17 @@ public final class SearchRenderer {
 	/** Run the per-target freshness probe (live {@code getBlockState} lookup) only on
 	 *  every N-th frame for any given target, staggered so on average ~1/N targets are
 	 *  probed per frame. The scanner already rebuilds every ~1s, so a mined block goes
-	 *  stale within at most {@code FRESHNESS_PERIOD}/fps + 1s anyway. */
-	private static final int FRESHNESS_PERIOD = 4;
+	 *  stale within at most {@code FRESHNESS_PERIOD}/fps + 1s anyway.
+	 *
+	 *  <p>Must be a power of two — {@link #render} uses a bitmask, not a modulo, to
+	 *  decide which targets to probe each frame.
+	 *
+	 *  <p>Increased from 4 → 8 when the scan radius cap doubled (16 → 32 chunks),
+	 *  which can produce up to 4× as many candidates and was the dominant cost
+	 *  on Pojav-class devices at high render distances. With the scanner still
+	 *  rebuilding every 20 ticks, the worst-case lag for a mined ore disappearing
+	 *  from the ESP is ~1.27s at 30 fps — invisible in practice. */
+	private static final int FRESHNESS_PERIOD = 8;
 
 	/** Re-used per frame to avoid allocating Vector3f / Quaternionf on the hot path.
 	 *  Render is only ever called on the main render thread, so a single static

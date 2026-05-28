@@ -16,7 +16,6 @@ import net.minecraft.tags.TagKey;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Input;
@@ -26,9 +25,11 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import ru.searchmod.SearchMod;
 import ru.searchmod.client.config.ConfigManager;
 import ru.searchmod.client.config.SearchConfig;
@@ -40,6 +41,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -138,6 +140,10 @@ public final class AutoMiner {
 	private static final int PICKUP_WINDOW_TICKS = 200;
 	/** Currently-targeted hostile mob (set when in combat). Reset to null whenever combat ends. */
 	private static LivingEntity combatTarget = null;
+	/** Tick at which the last full {@link #findThreateningMob} pass ran. */
+	private static int lastThreatScanTick = -1000;
+	/** Cached threat-scan result for re-use within {@link #THREAT_SCAN_PERIOD_TICKS}. */
+	private static LivingEntity cachedThreat = null;
 
 	/* ===== per-tick caches ===== */
 	/** TTL (ticks) for the lava-near-active-target check. Worlds don't fill with lava that fast. */
@@ -148,6 +154,11 @@ public final class AutoMiner {
 	private static final int BLACKLIST_SWEEP_PERIOD_TICKS = 20;
 	/** Re-verify {@link #isStillSelected} on the active target every Nth tick — block IDs don't change fast. */
 	private static final int STILL_SELECTED_RECHECK_PERIOD_TICKS = 10;
+	/** Re-run {@link #findThreateningMob} (full entity-list iteration + LoS raycast)
+	 *  at most every Nth tick when nothing is currently engaging us. Three ticks =
+	 *  150ms reaction latency, well below human perception, but cuts the cost of
+	 *  scanning level.entitiesForRendering() to 1/3 in entity-heavy scenes. */
+	private static final int THREAT_SCAN_PERIOD_TICKS = 3;
 
 	/** Last lava-near result for {@link #activeOreTarget} (true=hazard). */
 	private static boolean lavaCacheValue = false;
@@ -281,40 +292,60 @@ public final class AutoMiner {
 		// is not.
 		if ((tickCounter % BLACKLIST_SWEEP_PERIOD_TICKS) == 0) expireBlacklist();
 
-		// Self-defense — if a hostile mob is close, drop everything and fight first.
+		// Self-defense — if a hostile mob is close AND visible, drop everything and
+		// fight first. The full entity-list scan is throttled (see
+		// THREAT_SCAN_PERIOD_TICKS); when an active combatTarget is already engaged
+		// we re-validate it cheaply every tick (alive / in range / still visible)
+		// so combat itself stays at 20 Hz, only the discovery step is throttled.
 		if (cfg.autoMineFight) {
-			LivingEntity threat = findThreateningMob(level, player, cfg.autoMineCombatRange);
+			LivingEntity threat = acquireThreat(level, player, cfg);
 			if (threat != null) {
 				combatTarget = threat;
 				handleCombat(mc, player, level, gm, cfg);
 				return;
 			}
 			combatTarget = null;
-		}
-
-		// Auto-pickup window: for PICKUP_WINDOW_TICKS after each successful break,
-		// detour to any drop within autoMinePickupRadius. Mining resumes the moment
-		// no drop is in range or the window expires. Pure walking — vanilla pickup
-		// radius (~1.5 blocks) does the actual collection.
-		if (cfg.autoMinePickupItems && tickCounter < pickupUntilTick) {
-			ItemEntity drop = findNearestDrop(level, player, cfg.autoMinePickupRadius);
-			if (drop != null) {
-				// walkTowardEntity returns true while we're actively detouring; if it
-				// returns false the drop is unreachable (hazard / fall blocks our
-				// step) — abort the pickup window so we don't loop forever sneaking
-				// at the edge of a lava lake while a drop lingers in the lake.
-				boolean ok = walkTowardEntity(player, level, drop, cfg);
-				if (!ok) {
-					pickupUntilTick = 0;
-				} else {
-					state = State.PICKUP;
-					return;
-				}
-			}
+		} else {
+			combatTarget = null;
+			cachedThreat = null;
 		}
 
 		// Pick the best safe target out of the scan results.
 		BlockPos targetPos = selectTarget(level, player, cfg);
+
+		// Auto-pickup window: for PICKUP_WINDOW_TICKS after each successful break,
+		// detour to any drop within autoMinePickupRadius. We skip the detour when
+		// the next ore target is closer than the drop — walking to mine the next
+		// ore moves the bot through the drop's vanilla 1.5-block magnet range
+		// anyway, so the explicit detour was just adding ticks and a stiff
+		// cardinal turn between every crop on dense farms. User-visible fix for
+		// "долго собирал урожай".
+		if (cfg.autoMinePickupItems && tickCounter < pickupUntilTick) {
+			ItemEntity drop = findNearestDrop(level, player, cfg.autoMinePickupRadius);
+			if (drop != null) {
+				boolean preferOreOverDrop = false;
+				if (targetPos != null) {
+					double targetDistSq = player.distanceToSqr(
+							targetPos.getX() + 0.5,
+							targetPos.getY() + 0.5,
+							targetPos.getZ() + 0.5);
+					preferOreOverDrop = targetDistSq < drop.distanceToSqr(player);
+				}
+				if (!preferOreOverDrop) {
+					// walkTowardEntity returns true while we're actively detouring; if it
+					// returns false the drop is unreachable (hazard / fall blocks our
+					// step) — abort the pickup window so we don't loop forever sneaking
+					// at the edge of a lava lake while a drop lingers in the lake.
+					boolean ok = walkTowardEntity(player, level, drop, cfg);
+					if (!ok) {
+						pickupUntilTick = 0;
+					} else {
+						state = State.PICKUP;
+						return;
+					}
+				}
+			}
+		}
 
 		if (targetPos == null) {
 			// No safe target — idle. The scanner runs every ~1s so we'll re-evaluate soon.
@@ -394,10 +425,18 @@ public final class AutoMiner {
 		// nearest-first so the first surviving entry is the best by Euclidean distance.
 		// Lava check is fresh here (not cached) because we want correct answers when
 		// scanning fresh candidates — the cache only short-circuits the active target.
+		//
+		// {@code isStillSelected} is also fresh here: the scan result is up to ~1s
+		// stale, so right after a break it can still list the just-broken position
+		// (now air). Without this check the fallback would happily return that air
+		// position, the bot would aim at nothing, get stuck-detected, blacklist it,
+		// and only THEN pick the next crop — the visible "long collection time" on
+		// dense crop fields.
 		for (ScanResult.BlockTarget bt : result.blocks) {
 			BlockPos p = bt.pos();
 			if (isBlacklisted(p)) continue;
 			if (cfg.autoMineLavaCheckRadius > 0 && hasLavaNearby(level, p, cfg.autoMineLavaCheckRadius)) continue;
+			if (!isStillSelected(level, p, cfg)) continue;
 			return p;
 		}
 		return null;
@@ -1204,8 +1243,8 @@ public final class AutoMiner {
 		// a plain walking jump barely reaches the far edge and the player often
 		// slips back into the hole. So when gapAhead is true (or we're inside the
 		// post-commit lock window) force sprint regardless of preset.
-		boolean sprint = canWalk && (shouldSprint(player, target) || forceSprintBySpeedPreset(cfg))
-				&& !suppressSprintBySpeedPreset(cfg);
+		// Always-fastest profile: sprint whenever we're cleared to walk.
+		boolean sprint = canWalk;
 		if (gapAhead || gapLocked) sprint = canWalk;
 		// Only fire the jump key when actually on the ground — otherwise we either
 		// waste the press (vanilla ignores jump while airborne) or, worse, queue
@@ -1282,60 +1321,13 @@ public final class AutoMiner {
 		}
 	}
 
-	/* ===== speed presets ===== */
-
-	/**
-	 * Map {@link SearchConfig#autoMineSpeedPreset} (0..4) to a yaw-speed multiplier
-	 * that overrides the configured {@code autoMineYawSpeed}. Used by
-	 * {@link #applyHumanRotation} so the camera rotates slower at preset 0 and
-	 * markedly faster at preset 4 without the user having to fiddle with the
-	 * fine-tuning slider.
-	 */
-	private static float speedPresetYaw(SearchConfig cfg) {
-		int p = clamp01234(cfg.autoMineSpeedPreset);
-		float base = Math.max(0.5f, cfg.autoMineYawSpeed);
-		return switch (p) {
-			case 0 -> base * 0.35f;   // very slow camera
-			case 1 -> base * 0.65f;
-			case 2 -> base;            // normal
-			case 3 -> base * 1.6f;
-			case 4 -> base * 2.6f;     // very fast
-			default -> base;
-		};
-	}
-
-	/** True if the speed preset is high enough that we want to sprint even at short distance. */
-	private static boolean forceSprintBySpeedPreset(SearchConfig cfg) {
-		return clamp01234(cfg.autoMineSpeedPreset) >= 4;
-	}
-
-	/** True if the speed preset is so low we don't want to sprint at all. */
-	private static boolean suppressSprintBySpeedPreset(SearchConfig cfg) {
-		return clamp01234(cfg.autoMineSpeedPreset) <= 0;
-	}
-
-	/**
-	 * Map the speed preset to a swing period — at preset 4 we swing every tick
-	 * (looks more frantic), at preset 0 only every 12 ticks. Used by
-	 * {@link #swingIfDue}.
-	 */
-	private static int speedPresetSwingPeriod(SearchConfig cfg) {
-		int p = clamp01234(cfg.autoMineSpeedPreset);
-		return switch (p) {
-			case 0 -> 12;
-			case 1 -> 8;
-			case 2 -> SWING_PERIOD_TICKS; // 6 — vanilla feel
-			case 3 -> 3;
-			case 4 -> 1;
-			default -> SWING_PERIOD_TICKS;
-		};
-	}
-
-	private static int clamp01234(int v) {
-		if (v < 0) return 0;
-		if (v > 4) return 4;
-		return v;
-	}
+	/* ===== speed =====
+	 * The UI no longer exposes a Speed slider — the miner always runs at the
+	 * fastest profile (always sprint, full yaw cap, swing every tick). The old
+	 * speedPresetYaw / forceSprintBySpeedPreset / suppressSprintBySpeedPreset /
+	 * speedPresetSwingPeriod helpers were collapsed into inline constants at
+	 * their call sites; the only remaining knob is {@code cfg.autoMineYawSpeed}
+	 * (per-tick yaw cap, default 45°/tick). */
 
 	/** Aim at the given block and call continueDestroyBlock until it breaks. */
 	private static void mineBlock(LocalPlayer player, ClientLevel level,
@@ -1461,8 +1453,8 @@ public final class AutoMiner {
 	 */
 	private static void swingIfDue(LocalPlayer player, SearchConfig cfg, boolean force) {
 		if (!cfg.autoMineSwingAnimation) return;
-		int period = Math.max(1, speedPresetSwingPeriod(cfg));
-		if (!force && tickCounter - lastSwingTick < period) return;
+		// Always-fastest profile: swing every tick once the animation cooldown elapses.
+		if (!force && tickCounter - lastSwingTick < 1) return;
 		try {
 			player.swing(InteractionHand.MAIN_HAND);
 			lastSwingTick = tickCounter;
@@ -1494,23 +1486,25 @@ public final class AutoMiner {
 	/* ===== combat ===== */
 
 	/**
-	 * Locate the closest hostile mob that's a real threat to the player. We consider
-	 * "hostile" = instance of {@link Enemy}, and "threat" = either within close
-	 * proximity OR explicitly targeting the player via {@link Mob#getTarget()}.
-	 * Returns {@code null} if no threats found within {@code maxRange}.
-	 */
-	/**
 	 * Find the closest dropped {@link ItemEntity} within {@code maxRange} blocks of
 	 * the player. Skips items that are no longer alive (despawned / picked up). Used
 	 * by the auto-pickup detour so we can walk over to the drops the autominer just
 	 * produced. {@code null} = nothing worth detouring for.
+	 *
+	 * <p>Uses the level's typed AABB query rather than iterating
+	 * {@code entitiesForRendering()} — the latter walks every visible entity
+	 * (mobs, players, projectiles, xp orbs, item frames…) every call, while the
+	 * typed query uses MC's per-section entity index and only returns items
+	 * already inside the search box. Significant on entity-heavy worlds.
 	 */
 	private static ItemEntity findNearestDrop(ClientLevel level, LocalPlayer player, float maxRange) {
+		AABB box = player.getBoundingBox().inflate(maxRange);
+		List<ItemEntity> items = level.getEntitiesOfClass(ItemEntity.class, box, ItemEntity::isAlive);
 		double maxSq = maxRange * maxRange;
 		ItemEntity best = null;
 		double bestSq = Double.MAX_VALUE;
-		for (Entity e : level.entitiesForRendering()) {
-			if (!(e instanceof ItemEntity it) || !it.isAlive()) continue;
+		for (int i = 0, n = items.size(); i < n; i++) {
+			ItemEntity it = items.get(i);
 			double dSq = it.distanceToSqr(player);
 			if (dSq > maxSq) continue;
 			if (dSq < bestSq) {
@@ -1522,11 +1516,18 @@ public final class AutoMiner {
 	}
 
 	/**
-	 * Walk toward a non-block entity (currently used for dropped items). Picks the
-	 * cardinal closest to the entity, rotates toward it, presses forward. Refuses
-	 * to step into lava / off cliffs the same way {@link #walkTowardTarget} does.
-	 * Doesn't touch mining state — the caller must already have stopped any in-
-	 * progress break.
+	 * Walk toward a non-block entity (currently used for dropped items). Rotates
+	 * to face the entity directly (NOT cardinal-snapped) and presses forward at
+	 * sprint speed. Refuses to step into lava / off cliffs the same way
+	 * {@link #walkTowardTarget} does. Doesn't touch mining state — the caller
+	 * must already have stopped any in-progress break.
+	 *
+	 * <p>Direct-yaw vs cardinal-snap matters: drops bounce off-center after the
+	 * crop breaks, so an east-of-player drop is often slightly N or S of the
+	 * E/W axis. Cardinal-snap would flip 90° back and forth as the player
+	 * crossed each axis, and the bot would zigzag past the drop without
+	 * touching it. Direct yaw walks in a straight line until vanilla's 1.5-
+	 * block pickup magnet grabs the drop.
 	 *
 	 * <p>Returns {@code false} when the drop is unreachable from the current
 	 * position (hazard ahead or head blocked) so the caller can abort the pickup
@@ -1534,25 +1535,22 @@ public final class AutoMiner {
 	 */
 	private static boolean walkTowardEntity(LocalPlayer player, ClientLevel level,
 										   Entity drop, SearchConfig cfg) {
-		double dx = drop.getX() - player.getX();
-		double dz = drop.getZ() - player.getZ();
-		Direction cardinal;
-		if (Math.abs(dx) > Math.abs(dz)) {
-			cardinal = dx > 0 ? Direction.EAST : Direction.WEST;
-		} else {
-			cardinal = dz > 0 ? Direction.SOUTH : Direction.NORTH;
-		}
-		float wantYaw = cardinalYaw(cardinal);
-		float wantPitch = pitchTo(player.getEyePosition(), drop.position());
+		// Direct yaw at the drop, NOT a cardinal snap. The previous cardinal-snap
+		// version flipped 90° every time the player crossed the drop's E/W vs N/S
+		// axis, so the bot zigzagged past off-cardinal drops instead of walking
+		// straight to them — user-visible as "долго собирал урожай".
+		Vec3 eye = player.getEyePosition();
+		Vec3 dropPos = drop.position();
+		float wantYaw = yawTo(eye, dropPos);
+		float wantPitch = pitchTo(eye, dropPos);
 		applyHumanRotation(player, wantYaw, wantPitch, cfg);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
 		boolean facing = Math.abs(yawErr) <= WALK_AIM_DEG;
-		// Cardinal-aware hazard / blocked probes, same reasoning as walkTowardTarget.
 		boolean dangerous = cfg.autoMineAvoidHazards && facing
-				&& isCardinalDangerous(level, player, cardinal, cfg.autoMineSafeFallBlocks);
-		boolean blockedFwd = facing && isBlockedAheadCardinal(level, player, cardinal);
-		boolean headBlocked = facing && isHeadBlockedAheadCardinal(level, player, cardinal);
+				&& isStepDangerous(level, player, cfg.autoMineSafeFallBlocks);
+		boolean blockedFwd = facing && isBlockedAhead(level, player);
+		boolean headBlocked = facing && isHeadBlockedAhead(level, player);
 		boolean grounded = isGrounded(player);
 
 		boolean wantForward = facing && !dangerous && !headBlocked;
@@ -1564,7 +1562,7 @@ public final class AutoMiner {
 				/* right */ false,
 				/* jump */ wantJump,
 				/* shift */ dangerous,
-				/* sprint */ false);
+				/* sprint */ wantForward);
 
 		// Return false → tell the caller this drop is not reachable from here, so
 		// the pickup window gets cancelled and the autominer resumes selecting a
@@ -1572,25 +1570,73 @@ public final class AutoMiner {
 		return !dangerous && !headBlocked;
 	}
 
+	/**
+	 * Acquire the current combat target. Cheap path first: if there's a previously
+	 * acquired target still alive, in range and visible, keep it (re-running the
+	 * full entity scan would just rediscover the same mob). Otherwise run the
+	 * (throttled) full scan via {@link #findThreateningMob}.
+	 */
+	private static LivingEntity acquireThreat(ClientLevel level, LocalPlayer player, SearchConfig cfg) {
+		float maxRange = cfg.autoMineCombatRange;
+		double maxSq = maxRange * maxRange;
+		LivingEntity prev = combatTarget;
+		if (prev != null && prev.isAlive() && prev.distanceToSqr(player) <= maxSq
+				&& player.hasLineOfSight(prev)) {
+			return prev;
+		}
+		if (tickCounter - lastThreatScanTick < THREAT_SCAN_PERIOD_TICKS) {
+			// Re-use the previous scan result if it's still valid; otherwise return
+			// null and wait for the next scan tick. Validates the cached mob the
+			// same way as a freshly-acquired one.
+			LivingEntity c = cachedThreat;
+			if (c != null && c.isAlive() && c.distanceToSqr(player) <= maxSq
+					&& player.hasLineOfSight(c)) {
+				return c;
+			}
+			return null;
+		}
+		LivingEntity found = findThreateningMob(level, player, maxRange);
+		cachedThreat = found;
+		lastThreatScanTick = tickCounter;
+		return found;
+	}
+
+	/**
+	 * Closest hostile mob inside {@code maxRange} blocks that the player can
+	 * actually see ({@link LivingEntity#hasLineOfSight(Entity)} — the same
+	 * eye-to-eye ClipContext that vanilla mob AI uses). Mobs hidden behind walls
+	 * or inside unbroken caves are ignored so the miner never tries to attack
+	 * something it can't actually hit — matches the user-requested "бьёт мобов
+	 * которых видит и может ударить" semantics.
+	 *
+	 * <p>The previous policy required either {@code mob.getTarget() == player}
+	 * or proximity ≤ 4 blocks; both are dropped now because (a) mob targeting
+	 * is server-side and frequently absent on the client snapshot, and (b)
+	 * proximity alone produced false attacks on mobs sitting just on the other
+	 * side of a thin wall.
+	 *
+	 * <p>Performance note: the {@code dSq >= bestSq} guard runs <em>before</em>
+	 * the LoS raycast, so on a busy mob scene we only raycast each successive
+	 * "so far closest" candidate (typically O(log N)), not every entity.
+	 */
 	private static LivingEntity findThreateningMob(ClientLevel level, LocalPlayer player, float maxRange) {
+		// Same typed-AABB optimization as findNearestDrop: only walk hostile
+		// LivingEntities that actually live in the combat-range box, not the
+		// whole rendered-entity list.
+		AABB box = player.getBoundingBox().inflate(maxRange);
+		List<LivingEntity> candidates = level.getEntitiesOfClass(LivingEntity.class, box,
+				le -> le.isAlive() && le != player && le instanceof Enemy);
 		double maxSq = maxRange * maxRange;
 		LivingEntity best = null;
 		double bestSq = Double.MAX_VALUE;
-		for (Entity e : level.entitiesForRendering()) {
-			if (!(e instanceof LivingEntity le) || !le.isAlive()) continue;
-			if (!(le instanceof Enemy)) continue;
+		for (int i = 0, n = candidates.size(); i < n; i++) {
+			LivingEntity le = candidates.get(i);
 			double dSq = le.distanceToSqr(player);
 			if (dSq > maxSq) continue;
-			boolean targetingUs = (le instanceof Mob m) && m.getTarget() == player;
-			// Within 4 blocks any hostile is a threat regardless of getTarget()
-			// (creepers, mob spawners, server-throttled AI all skip the target field
-			// but they will damage us if we stand here).
-			boolean closeEnough = dSq <= 16.0;
-			if (!targetingUs && !closeEnough) continue;
-			if (dSq < bestSq) {
-				bestSq = dSq;
-				best = le;
-			}
+			if (dSq >= bestSq) continue;
+			if (!player.hasLineOfSight(le)) continue;
+			bestSq = dSq;
+			best = le;
 		}
 		return best;
 	}
@@ -1961,10 +2007,9 @@ public final class AutoMiner {
 	 * close — once on-target, the rotation freezes, so the camera no longer shakes.
 	 */
 	private static void applyHumanRotation(LocalPlayer player, float wantYaw, float wantPitch, SearchConfig cfg) {
-		// The speed preset (0..4) is the user-facing knob. The autoMineYawSpeed
-		// number stays as a fine-tuning override but the slider in the GUI
-		// effectively writes to the preset.
-		float yawCap = Math.max(0.5f, speedPresetYaw(cfg));
+		// Per-tick yaw cap from config (default 45°/tick). The lower clamp keeps
+		// rotation moving even if the user manually sets the field to ~0.
+		float yawCap = Math.max(0.5f, cfg.autoMineYawSpeed);
 		float pitchCap = Math.max(0.4f, yawCap * 0.7f);
 
 		float yawErr = wrapDeg(wantYaw - player.getYRot());
@@ -1997,20 +2042,40 @@ public final class AutoMiner {
 		return v;
 	}
 
-	/** True if the block directly in front of the player at feet level is solid (needs a jump). */
+	/** Vanilla {@code Player} step height — the player auto-steps over anything
+	 *  shorter than this without needing a jump. Used by the blocked-ahead probes
+	 *  to avoid spurious jumps over slabs, snow layers, dirt paths and similar
+	 *  partial-height blocks, which made the bot "подпрыгивал местами зачем то".
+	 *  (Player.maxUpStep() defaults to 0.6f in vanilla 1.21; we hardcode it here
+	 *  to avoid relying on a deprecated accessor.) */
+	private static final double STEP_HEIGHT = 0.6;
+
+	/** True if the block ahead of {@code feet} has a collision top tall enough
+	 *  that the player can't just step over it (i.e. requires a jump). Half-
+	 *  slabs, snow_layer, dirt_path, lily_pad, carpets, etc. return false. */
+	private static boolean needsJumpOver(ClientLevel level, BlockPos feet, LocalPlayer player) {
+		try {
+			BlockState s = level.getBlockState(feet);
+			if (s.isAir()) return false;
+			VoxelShape shape = s.getCollisionShape(level, feet);
+			if (shape.isEmpty()) return false;
+			double topY = feet.getY() + shape.max(Direction.Axis.Y);
+			return topY > player.getY() + STEP_HEIGHT;
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/** True if the block directly in front of the player at feet level needs a
+	 *  jump to clear (collision shape taller than {@link #STEP_HEIGHT}). Anything
+	 *  shorter the player auto-steps over — jumping there just wastes ticks and
+	 *  looks like the bot is hopping in place on a flat field. */
 	private static boolean isBlockedAhead(ClientLevel level, LocalPlayer player) {
 		double yaw = Math.toRadians(player.getYRot());
 		double fx = -Math.sin(yaw);
 		double fz = Math.cos(yaw);
 		BlockPos feet = BlockPos.containing(player.getX() + fx, player.getY() + 0.2, player.getZ() + fz);
-		try {
-			BlockState s = level.getBlockState(feet);
-			if (s.isAir()) return false;
-			return !s.getCollisionShape(level, feet).isEmpty();
-		} catch (Throwable t) {
-			SearchMod.LOGGER.debug("isBlockedAhead failed", t);
-			return false;
-		}
+		return needsJumpOver(level, feet, player);
 	}
 
 	/**
@@ -2019,21 +2084,14 @@ public final class AutoMiner {
 	 * instead of using the player's (possibly mid-rotation) yaw. This is the
 	 * authoritative probe when the walker has a known cardinal goal — using yaw
 	 * during the rotation transient can sample a block diagonal from where we
-	 * intend to step.
+	 * intend to step. Same step-height filter as {@link #isBlockedAhead}.
 	 */
 	private static boolean isBlockedAheadCardinal(ClientLevel level, LocalPlayer player, Direction cardinal) {
 		BlockPos feet = BlockPos.containing(
 				player.getX() + cardinal.getStepX(),
 				player.getY() + 0.2,
 				player.getZ() + cardinal.getStepZ());
-		try {
-			BlockState s = level.getBlockState(feet);
-			if (s.isAir()) return false;
-			return !s.getCollisionShape(level, feet).isEmpty();
-		} catch (Throwable t) {
-			SearchMod.LOGGER.debug("isBlockedAheadCardinal failed", t);
-			return false;
-		}
+		return needsJumpOver(level, feet, player);
 	}
 
 	/**
